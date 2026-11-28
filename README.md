@@ -29,8 +29,8 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2
 | Bundle | Disk Size | Warm RSS | Tracks | Albums (LPs) | Artists | Quantization |
 |---|---:|---:|---:|---:|---:|---|
 | **`v8.2-full`** | `3.25 GB` | `~2.4 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `B1+RHT` HNSW + `int8` |
-| **`v8.2-lite`** | `1.01 GB` | `~1.4 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `B1+RHT` HNSW + `NF4+RHT` |
-| **`v8.2-mini`** | `433 MB` | `~780 MB` | `100,000` | `50,000` (`50,000`) | `60,000` | `B1+RHT` HNSW + `NF4+RHT` |
+| **`v8.2-lite`** | `1.03 GB` | `~1.4 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `B1+RHT` HNSW + `NF4+RHT` |
+| **`v8.2-mini`** | `474 MB` | `~780 MB` | `100,000` | `50,000` (`50,000`) | `60,000` | `B1+RHT` HNSW + `NF4+RHT` |
 
 ### Measured HTTP Latency (Apple Silicon CPU, single binary)
 
@@ -48,10 +48,10 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2
 ### 1. Download a bundle
 
 ```bash
-# Downloads v8.2-mini (~433 MB, fits in 1 GB RAM) into ./bundles/v8.2-mini
+# Downloads v8.2-mini (~474 MB, fits in 1 GB RAM) into ./bundles/v8.2-mini
 ./scripts/download-bundle.sh mini
 
-# Or v8.2-lite (~1.01 GB, default)
+# Or v8.2-lite (~1.03 GB, default)
 ./scripts/download-bundle.sh lite
 
 # Or v8.2-full (~3.25 GB, full 1.68M catalog)
