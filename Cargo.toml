@@ -1,0 +1,33 @@
+[workspace]
+members = ["crates/tacet-rec", "crates/tacet-rec-server"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Tacet"]
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+half = "2"
+memmap2 = "0.9"
+moka = { version = "0.12", features = ["sync"] }
+ort = { version = "2.0.0-rc.15", features = ["download-binaries", "ndarray"] }
+parking_lot = "0.12"
+regex = "1"
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-normalization = "0.1"
+usearch = "2.26"

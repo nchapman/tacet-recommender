@@ -1,0 +1,1980 @@
+use crate::acarec::{ContentRecord, OnnxAcaRecEncoder};
+use crate::ann::BinaryHnswIndex;
+use crate::embeddings::EmbeddingTable;
+use crate::error::{RecError, Result};
+use crate::hygiene::{
+    ArtistGraphRules, clean_album_display_title, fold_ascii, has_worship_genres,
+    is_compilation_or_archival, is_live_variant, is_non_music_title, is_placeholder_name,
+    is_religious_mood, musicology_overlap, norm_isrc, normalize_title_stem,
+    parse_mood_decade_range,
+};
+use crate::math::{dot_f32, l2_normalize_inplace};
+use crate::npy::MmapNpy;
+use crate::sqlite::MetadataStore;
+use crate::types::{
+    AlbumItem, AlbumRecommendOptions, AlbumRecommendationResponse, ArtistItem,
+    ArtistRecommendOptions, ArtistRecommendationResponse, ArtistRef, BundleStats, ColdTrackSeed,
+    GenreCount, ResolveQuery, ResolveResponse, ResolveResultItem, ResolvedSeedInfo, SeedSpec,
+    SeedType, TrackItem, TrackRecommendOptions, TrackRecommendationResponse, UnresolvedSeed,
+};
+use crate::vibe::OnnxVibeEncoder;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+#[derive(Debug, Deserialize)]
+struct ModelMetaFile {
+    #[serde(default = "default_version")]
+    model_version: String,
+    #[serde(default)]
+    storage_format: String,
+}
+
+fn default_version() -> String {
+    "v8.2".to_string()
+}
+
+struct ResolvedSeed {
+    vector: Vec<f32>,
+    weight: f32,
+    basis: String,
+    exclude_track_id: Option<String>,
+    resolved_entity_id: Option<String>,
+    seed_type: SeedType,
+    raw_value: String,
+}
+
+pub struct RecommenderEngine {
+    pub model_version: String,
+    pub storage_format: String,
+    pub dim: usize,
+
+    track_ids: Vec<String>,
+    album_ids: Vec<String>,
+    album_lp_ids: Vec<String>,
+    artist_ids: Vec<String>,
+    genre_ids: Vec<String>,
+
+    track_to_idx: HashMap<String, usize>,
+    album_to_idx: HashMap<String, usize>,
+    artist_to_idx: HashMap<String, usize>,
+    genre_to_idx: HashMap<String, usize>,
+    album_lp_to_main_idx: Vec<Option<usize>>,
+
+    track_emb: EmbeddingTable,
+    album_emb: EmbeddingTable,
+    artist_emb: EmbeddingTable,
+    genre_emb: EmbeddingTable,
+
+    track_ann: BinaryHnswIndex,
+    album_lp_ann: BinaryHnswIndex,
+    artist_ann: BinaryHnswIndex,
+
+    metadata: MetadataStore,
+    artist_graph: ArtistGraphRules,
+    genre_counts: HashMap<String, u64>,
+    vibe: Option<OnnxVibeEncoder>,
+    acarec: Option<OnnxAcaRecEncoder>,
+}
+
+impl RecommenderEngine {
+    /// Load a compact `v8.2-full` / `v8.2-lite` bundle (accepts either bundle root or `model/` dir).
+    pub fn load(bundle_path: &Path) -> Result<Self> {
+        let model_dir = if bundle_path.join("metadata.sqlite").exists() {
+            bundle_path.to_path_buf()
+        } else if bundle_path.join("model").join("metadata.sqlite").exists() {
+            bundle_path.join("model")
+        } else {
+            return Err(RecError::Bundle(format!(
+                "metadata.sqlite not found in {}",
+                bundle_path.display()
+            )));
+        };
+
+        let meta: ModelMetaFile =
+            serde_json::from_str(&std::fs::read_to_string(model_dir.join("model_meta.json"))?)?;
+
+        let track_ids: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(model_dir.join("track_ids.json"))?)?;
+        let album_ids: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(model_dir.join("album_ids.json"))?)?;
+        let album_lp_ids: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(model_dir.join("album_lp_ids.json"))?)?;
+        let artist_ids: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(model_dir.join("artist_ids.json"))?)?;
+        let genre_ids: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(model_dir.join("genre_ids.json"))?)?;
+
+        let track_to_idx: HashMap<String, usize> = track_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.clone(), i))
+            .collect();
+        let album_to_idx: HashMap<String, usize> = album_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.clone(), i))
+            .collect();
+        let artist_to_idx: HashMap<String, usize> = artist_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.clone(), i))
+            .collect();
+        let genre_to_idx: HashMap<String, usize> = genre_ids
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.to_lowercase(), i))
+            .collect();
+        let album_lp_to_main_idx: Vec<Option<usize>> = album_lp_ids
+            .iter()
+            .map(|id| album_to_idx.get(id).copied())
+            .collect();
+
+        let signs_path = model_dir.join("rht_signs.npy");
+        let signs = MmapNpy::open(&signs_path)?.to_f32_vec()?;
+
+        let track_emb = EmbeddingTable::load(&model_dir, "track", Some(&signs))?;
+        let album_emb = EmbeddingTable::load(&model_dir, "album", Some(&signs))?;
+        let artist_emb = EmbeddingTable::load(&model_dir, "artist", Some(&signs))?;
+        let genre_emb = EmbeddingTable::load(&model_dir, "genre", None)?;
+        let dim = track_emb.dim();
+
+        let track_ann = BinaryHnswIndex::view(&model_dir.join("tracks_b1.usearch"), &signs, 4, 400)?;
+        let album_lp_ann =
+            BinaryHnswIndex::view(&model_dir.join("albums_lp_b1.usearch"), &signs, 4, 400)?;
+        let artist_ann =
+            BinaryHnswIndex::view(&model_dir.join("artists_b1.usearch"), &signs, 4, 400)?;
+
+        let metadata = MetadataStore::open(&model_dir.join("metadata.sqlite"))?;
+        let artist_graph = ArtistGraphRules::load(&model_dir.join("artist_graph.json"));
+        let genre_counts = metadata.get_genre_counts();
+
+        let vibe = match OnnxVibeEncoder::load(&model_dir, dim) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("Skipping ONNX Vibe encoder: {e}");
+                None
+            }
+        };
+        let acarec = match OnnxAcaRecEncoder::load(&model_dir) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("Skipping ONNX ACARec encoder: {e}");
+                None
+            }
+        };
+
+        Ok(Self {
+            model_version: meta.model_version,
+            storage_format: meta.storage_format,
+            dim,
+            track_ids,
+            album_ids,
+            album_lp_ids,
+            artist_ids,
+            genre_ids,
+            track_to_idx,
+            album_to_idx,
+            artist_to_idx,
+            genre_to_idx,
+            album_lp_to_main_idx,
+            track_emb,
+            album_emb,
+            artist_emb,
+            genre_emb,
+            track_ann,
+            album_lp_ann,
+            artist_ann,
+            metadata,
+            artist_graph,
+            genre_counts,
+            vibe,
+            acarec,
+        })
+    }
+
+    pub fn stats(&self) -> BundleStats {
+        BundleStats {
+            model_version: self.model_version.clone(),
+            storage_format: self.storage_format.clone(),
+            dim: self.dim,
+            tracks: self.track_ids.len(),
+            albums: self.album_ids.len(),
+            studio_albums: self.album_lp_ids.len(),
+            artists: self.artist_ids.len(),
+            genres: self.genre_ids.len(),
+            vibe_loaded: self.vibe.is_some(),
+            acarec_loaded: self.acarec.is_some(),
+        }
+    }
+
+    pub fn list_genres(&self) -> Vec<GenreCount> {
+        let mut out: Vec<GenreCount> = self
+            .genre_ids
+            .iter()
+            .map(|g| GenreCount {
+                genre: g.clone(),
+                track_count: self
+                    .genre_counts
+                    .get(&g.to_lowercase())
+                    .copied()
+                    .unwrap_or(0),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.track_count
+                .cmp(&a.track_count)
+                .then_with(|| a.genre.cmp(&b.genre))
+        });
+        out
+    }
+
+    pub fn encode_vibe(&self, text: &str) -> Result<Vec<f32>> {
+        let vibe = self
+            .vibe
+            .as_ref()
+            .ok_or_else(|| RecError::Bundle("Vibe ONNX encoder not loaded".into()))?;
+        vibe.encode(text)
+    }
+
+    pub fn track_embedding(&self, idx: usize) -> Vec<f32> {
+        self.track_emb.get_row(idx)
+    }
+
+    pub fn track_dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
+        self.track_emb.dot_subset(idxs, q_vec)
+    }
+
+    pub fn predict_cold_track(&self, seed: &ColdTrackSeed) -> Result<Option<(Vec<f32>, String)>> {
+        let artist_id = self.resolve_artist_id_from_cold_seed(seed);
+        let Some(aid) = artist_id else {
+            return Ok(None);
+        };
+
+        if let Some(acarec) = &self.acarec
+            && let Some(top_tids) = self.metadata.get_artist_top_tracks(&aid)
+        {
+            let kept: Vec<(String, usize)> = top_tids
+                .into_iter()
+                .filter_map(|t| self.track_to_idx.get(&t).copied().map(|idx| (t, idx)))
+                .take(acarec.max_ctx)
+                .collect();
+            if !kept.is_empty() {
+                let mut metas = Vec::with_capacity(kept.len());
+                let mut ctx_afs: Vec<Option<HashMap<String, f64>>> = Vec::with_capacity(kept.len());
+                let mut ctx_embs = Vec::with_capacity(kept.len());
+                for (tid, idx) in &kept {
+                    let tm = self.metadata.get_track(tid);
+                    let af64 = tm.as_ref().and_then(|m| {
+                        m.audio_features.as_ref().map(|af| {
+                            af.iter()
+                                .map(|(k, &v)| (k.clone(), v as f64))
+                                .collect::<HashMap<String, f64>>()
+                        })
+                    });
+                    metas.push(tm);
+                    ctx_afs.push(af64);
+                    ctx_embs.push(self.track_emb.get_row(*idx));
+                }
+                let empty_genres: Vec<String> = Vec::new();
+                let ctx_recs: Vec<ContentRecord<'_>> = metas
+                    .iter()
+                    .zip(ctx_afs.iter())
+                    .map(|(tm, af)| ContentRecord {
+                        title: tm.as_ref().map(|m| m.title.as_str()).unwrap_or(""),
+                        genres: tm
+                            .as_ref()
+                            .map(|m| m.genres.as_slice())
+                            .unwrap_or(&empty_genres),
+                        duration_ms: None,
+                        explicit: false,
+                        release_year: None,
+                        audio_features: af.as_ref(),
+                    })
+                    .collect();
+                let target = ContentRecord {
+                    title: seed.title.as_deref().unwrap_or(""),
+                    genres: &seed.genres,
+                    duration_ms: seed.duration_ms,
+                    explicit: seed.explicit.unwrap_or(false),
+                    release_year: seed.release_year,
+                    audio_features: seed.audio_features.as_ref(),
+                };
+                match acarec.predict(&target, &ctx_recs, &ctx_embs) {
+                    Ok(vec) => return Ok(Some((vec, "artist_catalog_attention".to_string()))),
+                    Err(e) => tracing::warn!("ACARec predict failed: {e}"),
+                }
+            }
+        }
+
+        if let Some(&aidx) = self.artist_to_idx.get(&aid) {
+            return Ok(Some((self.artist_emb.get_row(aidx), "artist".to_string())));
+        }
+        Ok(None)
+    }
+
+    fn resolve_artist_id_from_cold_seed(&self, seed: &ColdTrackSeed) -> Option<String> {
+        if let Some(ref aid) = seed.artist_id
+            && let Some(canon) = self.resolve_artist_id(aid)
+        {
+            return Some(canon);
+        }
+        if let Some(ref name) = seed.artist_name {
+            return self.resolve_artist_by_name(name);
+        }
+        None
+    }
+
+    pub fn resolve_track_id(&self, value: &str) -> Option<String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.track_to_idx.contains_key(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        if let Some(c) = self.metadata.resolve_alias("track", trimmed)
+            && self.track_to_idx.contains_key(&c)
+        {
+            return Some(c);
+        }
+        let isrc = norm_isrc(trimmed);
+        if isrc != trimmed
+            && let Some(c) = self.metadata.resolve_alias("track", &isrc)
+            && self.track_to_idx.contains_key(&c)
+        {
+            return Some(c);
+        }
+        None
+    }
+
+    pub fn resolve_album_id(&self, value: &str) -> Option<String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.album_to_idx.contains_key(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        if let Some(c) = self.metadata.resolve_alias("album", trimmed)
+            && self.album_to_idx.contains_key(&c)
+        {
+            return Some(c);
+        }
+        None
+    }
+
+    pub fn resolve_artist_by_name(&self, name: &str) -> Option<String> {
+        let low = name.trim().to_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if let Some(aid) = self.metadata.resolve_artist_name(&low)
+            && self.artist_to_idx.contains_key(&aid)
+        {
+            return Some(aid);
+        }
+        let folded = fold_ascii(&low);
+        if folded != low
+            && !folded.is_empty()
+            && let Some(aid) = self.metadata.resolve_artist_name(&folded)
+            && self.artist_to_idx.contains_key(&aid)
+        {
+            return Some(aid);
+        }
+        None
+    }
+
+    pub fn resolve_artist_id(&self, value: &str) -> Option<String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.artist_to_idx.contains_key(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        if let Some(c) = self.metadata.resolve_alias("artist", trimmed)
+            && self.artist_to_idx.contains_key(&c)
+        {
+            return Some(c);
+        }
+        if let Some(aid) = self.resolve_artist_by_name(trimmed) {
+            return Some(aid);
+        }
+        // Fallback: if caller passed a track ID/ISRC, resolve its primary artist
+        if let Some(tid) = self.resolve_track_id(trimmed)
+            && let Some(tm) = self.metadata.get_track(&tid)
+        {
+            for aid in &tm.artist_ids {
+                if self.artist_to_idx.contains_key(aid) {
+                    return Some(aid.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve_batch(&self, queries: &[ResolveQuery]) -> ResolveResponse {
+        let mut results = Vec::with_capacity(queries.len());
+        for q in queries {
+            let st = q.seed_type.trim().to_lowercase();
+            let (canon, basis) = match st.as_str() {
+                "track" => match self.resolve_track_id(&q.value) {
+                    Some(id) => (Some(id), Some("track".to_string())),
+                    None => (None, None),
+                },
+                "album" => match self.resolve_album_id(&q.value) {
+                    Some(id) => (Some(id), Some("album".to_string())),
+                    None => (None, None),
+                },
+                "artist" => match self.resolve_artist_id(&q.value) {
+                    Some(id) => (Some(id), Some("artist".to_string())),
+                    None => (None, None),
+                },
+                "genre" => {
+                    let g = q.value.trim().to_lowercase();
+                    match self.genre_to_idx.get(&g) {
+                        Some(&idx) => (Some(self.genre_ids[idx].clone()), Some("genre".to_string())),
+                        None => (None, None),
+                    }
+                }
+                _ => (None, None),
+            };
+            results.push(ResolveResultItem {
+                seed_type: q.seed_type.clone(),
+                value: q.value.clone(),
+                resolved: canon.is_some(),
+                canonical_id: canon,
+                basis,
+            });
+        }
+        ResolveResponse {
+            model_version: self.model_version.clone(),
+            results,
+        }
+    }
+
+    fn resolve_seed(&self, seed: &SeedSpec) -> Option<ResolvedSeed> {
+        let val = seed.value.trim();
+        if val.is_empty() {
+            return None;
+        }
+        match seed.entity_type {
+            SeedType::Track => {
+                let tid = self.resolve_track_id(val)?;
+                let idx = *self.track_to_idx.get(&tid)?;
+                Some(ResolvedSeed {
+                    vector: self.track_emb.get_row(idx),
+                    weight: seed.weight,
+                    basis: "track".to_string(),
+                    exclude_track_id: Some(tid.clone()),
+                    resolved_entity_id: Some(tid),
+                    seed_type: SeedType::Track,
+                    raw_value: val.to_string(),
+                })
+            }
+            SeedType::Album => {
+                let aid = self.resolve_album_id(val)?;
+                let idx = *self.album_to_idx.get(&aid)?;
+                Some(ResolvedSeed {
+                    vector: self.album_emb.get_row(idx),
+                    weight: seed.weight,
+                    basis: "album".to_string(),
+                    exclude_track_id: None,
+                    resolved_entity_id: Some(aid),
+                    seed_type: SeedType::Album,
+                    raw_value: val.to_string(),
+                })
+            }
+            SeedType::Artist => {
+                let aid = self.resolve_artist_id(val)?;
+                let idx = *self.artist_to_idx.get(&aid)?;
+                Some(ResolvedSeed {
+                    vector: self.artist_emb.get_row(idx),
+                    weight: seed.weight,
+                    basis: "artist".to_string(),
+                    exclude_track_id: None,
+                    resolved_entity_id: Some(aid),
+                    seed_type: SeedType::Artist,
+                    raw_value: val.to_string(),
+                })
+            }
+            SeedType::Genre => {
+                let idx = *self.genre_to_idx.get(&val.to_lowercase())?;
+                Some(ResolvedSeed {
+                    vector: self.genre_emb.get_row(idx),
+                    weight: seed.weight,
+                    basis: "genre".to_string(),
+                    exclude_track_id: None,
+                    resolved_entity_id: Some(self.genre_ids[idx].clone()),
+                    seed_type: SeedType::Genre,
+                    raw_value: val.to_string(),
+                })
+            }
+            SeedType::Mood => {
+                let vibe = self.vibe.as_ref()?;
+                let vec = vibe.encode(val).ok()?;
+                Some(ResolvedSeed {
+                    vector: vec,
+                    weight: seed.weight,
+                    basis: "mood".to_string(),
+                    exclude_track_id: None,
+                    resolved_entity_id: None,
+                    seed_type: SeedType::Mood,
+                    raw_value: val.to_string(),
+                })
+            }
+            SeedType::ColdTrack => None,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_all_seeds(
+        &self,
+        seeds: &[SeedSpec],
+        cold_tracks: &[ColdTrackSeed],
+    ) -> (
+        Option<Vec<f32>>,
+        Vec<ResolvedSeed>,
+        Vec<ResolvedSeed>,
+        Vec<ResolvedSeedInfo>,
+        Vec<UnresolvedSeed>,
+    ) {
+        let mut pos = Vec::new();
+        let mut neg = Vec::new();
+        let mut resolved_info = Vec::new();
+        let mut unresolved = Vec::new();
+
+        for s in seeds {
+            if let Some(rs) = self.resolve_seed(s) {
+                resolved_info.push(ResolvedSeedInfo {
+                    seed_type: rs.seed_type.as_str().to_string(),
+                    value: rs.raw_value.clone(),
+                    weight: rs.weight,
+                    basis: rs.basis.clone(),
+                    resolved_entity_id: rs.resolved_entity_id.clone(),
+                });
+                if rs.weight > 0.0 {
+                    pos.push(rs);
+                } else if rs.weight < 0.0 {
+                    neg.push(rs);
+                }
+            } else {
+                unresolved.push(UnresolvedSeed {
+                    seed_type: s.entity_type.as_str().to_string(),
+                    value: s.value.clone(),
+                });
+            }
+        }
+
+        for ct in cold_tracks {
+            let label = ct
+                .title
+                .clone()
+                .or_else(|| ct.artist_name.clone())
+                .or_else(|| ct.artist_id.clone())
+                .unwrap_or_else(|| "cold_track".to_string());
+            if let Ok(Some((vec, basis))) = self.predict_cold_track(ct) {
+                let aid = self.resolve_artist_id_from_cold_seed(ct);
+                let rs = ResolvedSeed {
+                    vector: vec,
+                    weight: ct.weight,
+                    basis: basis.clone(),
+                    exclude_track_id: None,
+                    resolved_entity_id: aid.clone(),
+                    seed_type: SeedType::ColdTrack,
+                    raw_value: label.clone(),
+                };
+                resolved_info.push(ResolvedSeedInfo {
+                    seed_type: "cold_track".to_string(),
+                    value: label,
+                    weight: ct.weight,
+                    basis,
+                    resolved_entity_id: aid,
+                });
+                if rs.weight > 0.0 {
+                    pos.push(rs);
+                } else if rs.weight < 0.0 {
+                    neg.push(rs);
+                }
+            } else {
+                unresolved.push(UnresolvedSeed {
+                    seed_type: "cold_track".to_string(),
+                    value: label,
+                });
+            }
+        }
+
+        if pos.is_empty() {
+            return (None, pos, neg, resolved_info, unresolved);
+        }
+
+        let query = self.build_query_vector(&pos, &neg);
+        (query, pos, neg, resolved_info, unresolved)
+    }
+
+    fn build_query_vector(&self, pos: &[ResolvedSeed], neg: &[ResolvedSeed]) -> Option<Vec<f32>> {
+        let mut ent_vec = vec![0.0f32; self.dim];
+        let mut mood_vec = vec![0.0f32; self.dim];
+        let mut w_ent = 0.0f32;
+        let mut w_mood = 0.0f32;
+
+        for r in pos {
+            if r.basis == "mood" {
+                w_mood += r.weight;
+                for (a, &b) in mood_vec.iter_mut().zip(r.vector.iter()) {
+                    *a += r.weight * b;
+                }
+            } else {
+                w_ent += r.weight;
+                for (a, &b) in ent_vec.iter_mut().zip(r.vector.iter()) {
+                    *a += r.weight * b;
+                }
+            }
+        }
+
+        let mut q = if w_ent > 0.0 && w_mood > 0.0 {
+            l2_normalize_inplace(&mut ent_vec);
+            l2_normalize_inplace(&mut mood_vec);
+            let alpha = (0.55 * w_mood / (w_ent + w_mood)).min(0.38);
+            ent_vec
+                .iter()
+                .zip(mood_vec.iter())
+                .map(|(&e, &m)| (1.0 - alpha) * e + alpha * m)
+                .collect()
+        } else if w_ent > 0.0 {
+            ent_vec
+        } else {
+            mood_vec
+        };
+
+        if !neg.is_empty() {
+            for r in neg {
+                let w = r.weight.abs() * 0.25;
+                for (a, &b) in q.iter_mut().zip(r.vector.iter()) {
+                    *a -= w * b;
+                }
+            }
+        }
+
+        if l2_normalize_inplace(&mut q) {
+            Some(q)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_multi_and_neg(
+        &self,
+        base_scores: &[f32],
+        cand_embs: &[Vec<f32>],
+        pos: &[ResolvedSeed],
+        neg: &[ResolvedSeed],
+        lse_temp: f32,
+        neg_beta: f32,
+        neg_tau: f32,
+    ) -> Vec<f32> {
+        let n = base_scores.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if pos.len() <= 1 && neg.is_empty() {
+            return base_scores.to_vec();
+        }
+
+        let ent_pos: Vec<&ResolvedSeed> = pos.iter().filter(|r| r.basis != "mood").collect();
+        let mood_pos: Vec<&ResolvedSeed> = pos.iter().filter(|r| r.basis == "mood").collect();
+
+        let score_group = |group: &[&ResolvedSeed]| -> Vec<f32> {
+            if group.len() == 1 {
+                return cand_embs
+                    .iter()
+                    .map(|e| dot_f32(e, &group[0].vector))
+                    .collect();
+            }
+            let total_w: f32 = group.iter().map(|r| r.weight).sum::<f32>().max(1e-8);
+            let weights: Vec<f32> = group.iter().map(|r| r.weight / total_w).collect();
+            let mut out = Vec::with_capacity(n);
+            for e in cand_embs {
+                let mut max_s = f32::NEG_INFINITY;
+                let mut sims = Vec::with_capacity(group.len());
+                for r in group {
+                    let s = dot_f32(e, &r.vector);
+                    if s > max_s {
+                        max_s = s;
+                    }
+                    sims.push(s);
+                }
+                let mut sum_exp = 0.0f32;
+                for (s, &w) in sims.iter().zip(weights.iter()) {
+                    sum_exp += w * ((s - max_s) * lse_temp).exp();
+                }
+                out.push(max_s + sum_exp.max(1e-12).ln() / lse_temp);
+            }
+            out
+        };
+
+        let mut scores = if !ent_pos.is_empty() && !mood_pos.is_empty() {
+            let ent_scores = score_group(&ent_pos);
+            let mut m_vec = vec![0.0f32; self.dim];
+            let mut w_m = 0.0f32;
+            for r in &mood_pos {
+                w_m += r.weight;
+                for (a, &b) in m_vec.iter_mut().zip(r.vector.iter()) {
+                    *a += r.weight * b;
+                }
+            }
+            l2_normalize_inplace(&mut m_vec);
+            let mood_scores: Vec<f32> = cand_embs.iter().map(|e| dot_f32(e, &m_vec)).collect();
+            let w_e: f32 = ent_pos.iter().map(|r| r.weight).sum();
+            let alpha = (0.48 * w_m / (w_e + w_m)).min(0.34);
+
+            // Standardize mood_scores spread to match ent_scores (calibrated artist+vibe steering)
+            let mean_e = ent_scores.iter().sum::<f32>() / n as f32;
+            let std_e = (ent_scores.iter().map(|&s| (s - mean_e).powi(2)).sum::<f32>() / n as f32)
+                .sqrt()
+                .max(1e-4);
+            let mean_m = mood_scores.iter().sum::<f32>() / n as f32;
+            let std_m = (mood_scores.iter().map(|&s| (s - mean_m).powi(2)).sum::<f32>() / n as f32)
+                .sqrt()
+                .max(1e-4);
+
+            ent_scores
+                .iter()
+                .zip(mood_scores.iter())
+                .map(|(&es, &ms)| {
+                    let ms_adj = mean_e + (ms - mean_m) * (std_e / std_m);
+                    (1.0 - alpha) * es + alpha * ms_adj
+                })
+                .collect()
+        } else if !ent_pos.is_empty() {
+            score_group(&ent_pos)
+        } else {
+            score_group(&mood_pos)
+        };
+
+        if !neg.is_empty() {
+            let max_neg_w = neg
+                .iter()
+                .map(|r| r.weight.abs())
+                .fold(0.0f32, f32::max)
+                .max(1e-8);
+            for (i, e) in cand_embs.iter().enumerate() {
+                let mut penalty = 0.0f32;
+                for r in neg {
+                    let sim = dot_f32(e, &r.vector);
+                    let hinge = (sim - neg_tau).max(0.0);
+                    let w_scale = (r.weight.abs() / max_neg_w).min(1.5);
+                    penalty = penalty.max(neg_beta * w_scale * hinge);
+                }
+                scores[i] -= penalty;
+            }
+        }
+        scores
+    }
+
+    fn mmr_select_indices(
+        scores: &[f32],
+        embs: &[Vec<f32>],
+        diversity: f32,
+        limit: usize,
+    ) -> (Vec<usize>, Vec<f32>) {
+        let n = scores.len();
+        let k = n.min(limit);
+        if k == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut selected = Vec::with_capacity(k);
+        let mut sel_scores = Vec::with_capacity(k);
+        let mut chosen = vec![false; n];
+        let mut max_sim = vec![f32::NEG_INFINITY; n];
+        let tau = 0.55f32;
+
+        // First pick: highest base score
+        let first = (0..n)
+            .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+            .unwrap();
+        chosen[first] = true;
+        selected.push(first);
+        sel_scores.push(scores[first]);
+
+        for _ in 1..k {
+            let last = *selected.last().unwrap();
+            let last_emb = &embs[last];
+            let mut best_i = None;
+            let mut best_val = f32::NEG_INFINITY;
+
+            for i in 0..n {
+                if chosen[i] {
+                    continue;
+                }
+                let s = dot_f32(&embs[i], last_emb);
+                if s > max_sim[i] {
+                    max_sim[i] = s;
+                }
+                let pen = (max_sim[i] - tau).max(0.0);
+                let val = scores[i] - diversity * pen;
+                if val > best_val {
+                    best_val = val;
+                    best_i = Some(i);
+                }
+            }
+            let Some(bi) = best_i else { break };
+            chosen[bi] = true;
+            selected.push(bi);
+            sel_scores.push(best_val);
+        }
+        (selected, sel_scores)
+    }
+
+    fn search_ann(
+        &self,
+        q_vec: &[f32],
+        mat: &EmbeddingTable,
+        ann: &BinaryHnswIndex,
+        k: usize,
+    ) -> Result<(Vec<usize>, Vec<f32>)> {
+        let k_eff = k.min(mat.n_rows());
+        if k_eff == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let raw_idxs = ann.search_candidates(q_vec, k_eff)?;
+        let raw_scores = mat.dot_subset(&raw_idxs, q_vec);
+        let mut pairs: Vec<(usize, f32)> =
+            raw_idxs.into_iter().zip(raw_scores).collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(k_eff);
+        let (idxs, scores): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
+        Ok((idxs, scores))
+    }
+
+    pub fn similar_tracks(
+        &self,
+        id: &str,
+        opts: &TrackRecommendOptions,
+    ) -> Result<TrackRecommendationResponse> {
+        let seeds = vec![SeedSpec {
+            entity_type: SeedType::Track,
+            value: id.to_string(),
+            weight: 1.0,
+        }];
+        self.recommend_tracks(&seeds, &[], opts)
+    }
+
+    pub fn similar_albums(
+        &self,
+        id: &str,
+        opts: &AlbumRecommendOptions,
+    ) -> Result<AlbumRecommendationResponse> {
+        let seeds = vec![SeedSpec {
+            entity_type: SeedType::Album,
+            value: id.to_string(),
+            weight: 1.0,
+        }];
+        self.recommend_albums(&seeds, &[], opts)
+    }
+
+    pub fn similar_artists(
+        &self,
+        id: &str,
+        opts: &ArtistRecommendOptions,
+    ) -> Result<ArtistRecommendationResponse> {
+        let seeds = vec![SeedSpec {
+            entity_type: SeedType::Artist,
+            value: id.to_string(),
+            weight: 1.0,
+        }];
+        self.recommend_artists(&seeds, &[], opts)
+    }
+
+    pub fn recommend_next(
+        &self,
+        recent_tracks: &[String],
+        skipped_tracks: &[String],
+        opts: &TrackRecommendOptions,
+    ) -> Result<TrackRecommendationResponse> {
+        if recent_tracks.is_empty() {
+            return Err(RecError::InvalidRequest(
+                "recentTracks cannot be empty".into(),
+            ));
+        }
+        let mut seeds = Vec::with_capacity(recent_tracks.len() + skipped_tracks.len());
+        let n_rec = recent_tracks.len();
+        for (i, tid) in recent_tracks.iter().enumerate() {
+            let recency_w = 0.70f32.powi((n_rec - 1 - i) as i32);
+            seeds.push(SeedSpec {
+                entity_type: SeedType::Track,
+                value: tid.clone(),
+                weight: recency_w,
+            });
+        }
+        for tid in skipped_tracks {
+            seeds.push(SeedSpec {
+                entity_type: SeedType::Track,
+                value: tid.clone(),
+                weight: -3.0,
+            });
+        }
+        self.recommend_tracks(&seeds, &[], opts)
+    }
+
+    pub fn recommend_tracks(
+        &self,
+        seeds: &[SeedSpec],
+        cold_tracks: &[ColdTrackSeed],
+        opts: &TrackRecommendOptions,
+    ) -> Result<TrackRecommendationResponse> {
+        if let Some(ref af) = opts.audio_filters {
+            af.validate().map_err(RecError::InvalidRequest)?;
+        }
+        let (query_opt, pos, neg, resolved_info, unresolved) =
+            self.resolve_all_seeds(seeds, cold_tracks);
+        let Some(q_vec) = query_opt else {
+            return Ok(TrackRecommendationResponse {
+                model_version: self.model_version.clone(),
+                basis: "none".to_string(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds: unresolved,
+                tracks: Vec::new(),
+            });
+        };
+
+        let basis = if pos.len() == 1 && neg.is_empty() {
+            pos[0].basis.clone()
+        } else {
+            "multi".to_string()
+        };
+
+        let mut excluded: HashSet<String> = HashSet::new();
+        let mut seen_work_ids: HashSet<String> = HashSet::new();
+        let mut seen_stems: HashSet<(String, String)> = HashSet::new();
+        let mut pos_mood_texts: Vec<String> = Vec::new();
+        let mut pos_seed_artist_ids: HashSet<String> = HashSet::new();
+
+        for ex in &opts.exclude_track_ids {
+            excluded.insert(ex.clone());
+            if let Some(canon) = self.resolve_track_id(ex) {
+                excluded.insert(canon);
+            }
+        }
+        for rs in pos.iter().chain(neg.iter()) {
+            if let Some(ref ex_tid) = rs.exclude_track_id {
+                excluded.insert(ex_tid.clone());
+                if let Some(tm) = self.metadata.get_track(ex_tid) {
+                    if let Some(ref wid) = tm.work_id {
+                        seen_work_ids.insert(wid.clone());
+                    }
+                    let (stem, _) = normalize_title_stem(&tm.title);
+                    let prim_a = tm.artist_ids.first().cloned().unwrap_or_default();
+                    if !stem.is_empty() {
+                        seen_stems.insert((prim_a, stem));
+                    }
+                }
+            }
+        }
+        for rs in &pos {
+            if rs.basis == "mood" {
+                pos_mood_texts.push(rs.raw_value.clone());
+            }
+            if let Some(ref eid) = rs.resolved_entity_id {
+                match rs.seed_type {
+                    SeedType::Artist | SeedType::ColdTrack => {
+                        pos_seed_artist_ids.insert(eid.clone());
+                    }
+                    SeedType::Track => {
+                        if let Some(tm) = self.metadata.get_track(eid) {
+                            for a in &tm.artist_ids {
+                                pos_seed_artist_ids.insert(a.clone());
+                            }
+                        }
+                    }
+                    SeedType::Album => {
+                        if let Some(am) = self.metadata.get_album(eid) {
+                            for a in &am.artist_ids {
+                                pos_seed_artist_ids.insert(a.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let active_audio = opts.audio_filters.as_ref().is_some_and(|a| a.is_active());
+        let vibe_dec_range = parse_mood_decade_range(&pos_mood_texts);
+        let suppress_worship = !pos_mood_texts.is_empty()
+            && !is_religious_mood(&pos_mood_texts)
+            && !pos_seed_artist_ids.iter().any(|aid| {
+                self.metadata
+                    .get_artist(aid)
+                    .is_some_and(|am| has_worship_genres(&am.genres))
+            });
+
+        let mut pool_k = self.track_ids.len().min((opts.limit * 15).max(500));
+        if active_audio || vibe_dec_range.is_some() || suppress_worship {
+            pool_k = self.track_ids.len().min(pool_k.max(5000));
+        }
+
+        let (cand_idxs, base_scores) =
+            self.search_ann(&q_vec, &self.track_emb, &self.track_ann, pool_k)?;
+        if cand_idxs.is_empty() {
+            return Ok(TrackRecommendationResponse {
+                model_version: self.model_version.clone(),
+                basis,
+                resolved_seeds: resolved_info,
+                unresolved_seeds: unresolved,
+                tracks: Vec::new(),
+            });
+        }
+
+        let mut cand_embs: Option<Vec<Vec<f32>>> = None;
+        let mut scores = if pos.len() > 1 || !neg.is_empty() {
+            let embs = self.track_emb.get_rows(&cand_idxs);
+            let s = self.score_multi_and_neg(
+                &base_scores,
+                &embs,
+                &pos,
+                &neg,
+                opts.lse_temp,
+                opts.neg_beta,
+                opts.neg_tau,
+            );
+            cand_embs = Some(embs);
+            s
+        } else {
+            base_scores
+        };
+
+        // Track-level adjustments: acclaim, live-variant penalty, decade alignment, novelty
+        for (j, &t_idx) in cand_idxs.iter().enumerate() {
+            if let Some(tm) = self.metadata.get_track(&self.track_ids[t_idx]) {
+                if opts.novelty == 0.0 && tm.acclaim != 0.0 {
+                    scores[j] += 0.025 * tm.acclaim;
+                }
+                if is_live_variant(&tm.title) {
+                    scores[j] -= 0.045;
+                }
+                if let Some((dec_lo, dec_hi)) = vibe_dec_range
+                    && let Some(ref alb_id) = tm.album_id
+                    && let Some(am) = self.metadata.get_album(alb_id)
+                    && let Some(yr) = am.release_year
+                {
+                    if yr >= dec_lo && yr <= dec_hi {
+                        scores[j] += 0.050;
+                    } else if (yr < dec_lo - 4) || (yr > dec_hi + 4) {
+                        scores[j] -= 0.045;
+                    }
+                }
+                if opts.novelty != 0.0 {
+                    let pop_norm = ((tm.popularity.max(0) as f32) + 1.0).ln() / 12.0;
+                    scores[j] -= opts.novelty * pop_norm;
+                }
+            }
+        }
+
+        let (order, eff_score_map): (Vec<usize>, HashMap<usize, f32>) =
+            if opts.diversity > 0.0 && !scores.is_empty() {
+                let mmr_limit = scores.len().min((opts.limit * 8).max(250));
+                let (order_list, mmr_scores) = if let Some(ref embs) = cand_embs {
+                    Self::mmr_select_indices(&scores, embs, opts.diversity, mmr_limit)
+                } else {
+                    let pool_n = scores.len().min((mmr_limit * 2).max(500));
+                    let mut all_pos: Vec<usize> = (0..scores.len()).collect();
+                    all_pos.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                    all_pos.truncate(pool_n);
+                    let sub_idxs: Vec<usize> = all_pos.iter().map(|&p| cand_idxs[p]).collect();
+                    let sub_scores: Vec<f32> = all_pos.iter().map(|&p| scores[p]).collect();
+                    let sub_embs = self.track_emb.get_rows(&sub_idxs);
+                    let (sub_ord, sub_sc) =
+                        Self::mmr_select_indices(&sub_scores, &sub_embs, opts.diversity, mmr_limit);
+                    (
+                        sub_ord.into_iter().map(|i| all_pos[i]).collect(),
+                        sub_sc,
+                    )
+                };
+                let map: HashMap<usize, f32> = order_list
+                    .iter()
+                    .copied()
+                    .zip(mmr_scores)
+                    .collect();
+                let mut rest: Vec<usize> = (0..scores.len())
+                    .filter(|i| !map.contains_key(i))
+                    .collect();
+                rest.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                let mut combined = order_list;
+                combined.extend(rest);
+                (combined, map)
+            } else {
+                let mut ord: Vec<usize> = (0..scores.len()).collect();
+                ord.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                (ord, HashMap::new())
+            };
+
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        let mut album_counts: HashMap<String, usize> = HashMap::new();
+        let mut recent_artists: VecDeque<HashSet<String>> = VecDeque::new();
+        let mut accepted_prim_aids: Vec<String> = Vec::new();
+        let mut related_project_slots = 0usize;
+        let mut selected: Vec<TrackItem> = Vec::with_capacity(opts.limit);
+
+        for pos_i in order {
+            if selected.len() >= opts.limit {
+                break;
+            }
+            let t_idx = cand_idxs[pos_i];
+            let tid = &self.track_ids[t_idx];
+            if excluded.contains(tid) {
+                continue;
+            }
+            let Some(tm) = self.metadata.get_track(tid) else {
+                continue;
+            };
+            if is_non_music_title(&tm.title)
+                || tm.artist_names.first().is_some_and(|n| is_placeholder_name(n))
+            {
+                continue;
+            }
+            if suppress_worship && has_worship_genres(&tm.genres) {
+                continue;
+            }
+            if let Some(ref af) = opts.audio_filters
+                && !af.matches(tm.audio_features.as_ref())
+            {
+                continue;
+            }
+            if let Some(ref wid) = tm.work_id
+                && seen_work_ids.contains(wid)
+            {
+                continue;
+            }
+            let (stem, _) = normalize_title_stem(&tm.title);
+            let prim_aid = tm.artist_ids.first().cloned().unwrap_or_default();
+            if !stem.is_empty() && seen_stems.contains(&(prim_aid.clone(), stem.clone())) {
+                continue;
+            }
+            if opts.max_per_artist > 0
+                && !prim_aid.is_empty()
+                && artist_counts.get(&prim_aid).copied().unwrap_or(0) >= opts.max_per_artist
+            {
+                continue;
+            }
+            if opts.artist_spacing > 0
+                && !prim_aid.is_empty()
+                && recent_artists.iter().any(|s| s.contains(&prim_aid))
+            {
+                continue;
+            }
+            if opts.max_per_album > 0
+                && let Some(ref alb_id) = tm.album_id
+                && album_counts.get(alb_id).copied().unwrap_or(0) >= opts.max_per_album
+            {
+                continue;
+            }
+            if !prim_aid.is_empty() {
+                let mut is_self_dup = false;
+                let mut is_rel = false;
+                for prev in &accepted_prim_aids {
+                    if prev != &prim_aid {
+                        if self.artist_graph.is_self_alias(prev, &prim_aid) {
+                            is_self_dup = true;
+                            break;
+                        }
+                        if self.artist_graph.is_related_project(prev, &prim_aid) {
+                            is_rel = true;
+                        }
+                    }
+                }
+                if is_self_dup || (is_rel && related_project_slots >= 1) {
+                    continue;
+                }
+                if is_rel {
+                    related_project_slots += 1;
+                }
+            }
+
+            if let Some(ref wid) = tm.work_id {
+                seen_work_ids.insert(wid.clone());
+            }
+            if !stem.is_empty() {
+                seen_stems.insert((prim_aid.clone(), stem));
+            }
+            if !prim_aid.is_empty() {
+                *artist_counts.entry(prim_aid.clone()).or_insert(0) += 1;
+                accepted_prim_aids.push(prim_aid.clone());
+                if opts.artist_spacing > 0 {
+                    let mut set = HashSet::new();
+                    for a in &tm.artist_ids {
+                        set.insert(a.clone());
+                    }
+                    recent_artists.push_back(set);
+                    while recent_artists.len() > opts.artist_spacing {
+                        recent_artists.pop_front();
+                    }
+                }
+            }
+            if let Some(ref alb_id) = tm.album_id {
+                *album_counts.entry(alb_id.clone()).or_insert(0) += 1;
+            }
+
+            let artists: Vec<ArtistRef> = tm
+                .artist_ids
+                .iter()
+                .enumerate()
+                .map(|(i, aid)| ArtistRef {
+                    id: aid.clone(),
+                    name: tm
+                        .artist_names
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| aid.clone()),
+                })
+                .collect();
+            let raw_score = eff_score_map.get(&pos_i).copied().unwrap_or(scores[pos_i]);
+            let score = (raw_score * 100_000.0).round() / 100_000.0;
+
+            selected.push(TrackItem {
+                track_id: tm.track_id.clone(),
+                isrc: tm.isrc.clone(),
+                title: tm.title.clone(),
+                artists,
+                album_id: tm.album_id.clone(),
+                album_title: tm.album_title.clone(),
+                genres: tm.genres.clone(),
+                audio_features: tm.audio_features.clone(),
+                score,
+            });
+        }
+
+        Ok(TrackRecommendationResponse {
+            model_version: self.model_version.clone(),
+            basis,
+            resolved_seeds: resolved_info,
+            unresolved_seeds: unresolved,
+            tracks: selected,
+        })
+    }
+
+    pub fn recommend_albums(
+        &self,
+        seeds: &[SeedSpec],
+        cold_tracks: &[ColdTrackSeed],
+        opts: &AlbumRecommendOptions,
+    ) -> Result<AlbumRecommendationResponse> {
+        if let (Some(lo), Some(hi)) = (opts.release_year_min, opts.release_year_max)
+            && lo > hi
+        {
+            return Err(RecError::InvalidRequest(
+                "releaseYearMin must be <= releaseYearMax".into(),
+            ));
+        }
+        let (query_opt, pos, neg, resolved_info, unresolved) =
+            self.resolve_all_seeds(seeds, cold_tracks);
+        let Some(query) = query_opt else {
+            return Ok(AlbumRecommendationResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds: unresolved,
+                albums: Vec::new(),
+            });
+        };
+
+        let allowed_types: Option<HashSet<String>> = opts
+            .album_types
+            .as_ref()
+            .map(|v| v.iter().map(|s| s.to_lowercase()).collect());
+        let studio_lp_mode = allowed_types
+            .as_ref()
+            .is_some_and(|s| s.len() == 1 && s.contains("album"))
+            && opts.deduplicate_editions;
+
+        let mut excluded: HashSet<String> = HashSet::new();
+        let mut seed_artist_ids: HashSet<String> = HashSet::new();
+        let mut seed_followers: Vec<i64> = Vec::new();
+        let mut seed_alb_pops: Vec<i64> = Vec::new();
+        let mut seed_musicology: HashMap<String, f64> = HashMap::new();
+        let mut pos_mood_texts: Vec<String> = Vec::new();
+
+        for ex in &opts.exclude_album_ids {
+            excluded.insert(ex.clone());
+            if let Some(c) = self.resolve_album_id(ex) {
+                excluded.insert(c);
+            }
+        }
+        for rs in pos.iter().chain(neg.iter()) {
+            let is_pos = rs.weight > 0.0;
+            if rs.basis == "mood" && is_pos {
+                pos_mood_texts.push(rs.raw_value.clone());
+            }
+            if let Some(ref rid) = rs.resolved_entity_id {
+                match rs.seed_type {
+                    SeedType::Album => {
+                        excluded.insert(rid.clone());
+                        if let Some(am) = self.metadata.get_album(rid) {
+                            if let Some(ref c) = am.canonical_album_id {
+                                excluded.insert(c.clone());
+                            }
+                            if is_pos {
+                                if let Some(p) = am.popularity {
+                                    seed_alb_pops.push(p);
+                                }
+                                if let Some(ref mus) = am.musicology {
+                                    for (k, &v) in mus {
+                                        *seed_musicology.entry(k.clone()).or_insert(0.0) += v;
+                                    }
+                                }
+                            }
+                            for (i, aid) in am.artist_ids.iter().enumerate() {
+                                seed_artist_ids.insert(aid.clone());
+                                if is_pos
+                                    && i == 0
+                                    && let Some(artm) = self.metadata.get_artist(aid)
+                                    && let Some(f) = artm.followers_total
+                                {
+                                    seed_followers.push(f);
+                                }
+                            }
+                        }
+                    }
+                    SeedType::Artist | SeedType::ColdTrack => {
+                        seed_artist_ids.insert(rid.clone());
+                        if is_pos && let Some(artm) = self.metadata.get_artist(rid) {
+                            if let Some(f) = artm.followers_total {
+                                seed_followers.push(f);
+                            }
+                            if let Some(ref mus) = artm.musicology {
+                                for (k, &v) in mus {
+                                    *seed_musicology.entry(k.clone()).or_insert(0.0) += v;
+                                }
+                            }
+                        }
+                    }
+                    SeedType::Track => {
+                        if let Some(tm) = self.metadata.get_track(rid)
+                            && let Some(aid) = tm.artist_ids.first()
+                        {
+                            seed_artist_ids.insert(aid.clone());
+                            if is_pos
+                                && let Some(artm) = self.metadata.get_artist(aid)
+                                && let Some(f) = artm.followers_total
+                            {
+                                seed_followers.push(f);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let vibe_dec_range = parse_mood_decade_range(&pos_mood_texts);
+        let suppress_worship = !pos_mood_texts.is_empty()
+            && !is_religious_mood(&pos_mood_texts)
+            && !seed_artist_ids.iter().any(|aid| {
+                self.metadata
+                    .get_artist(aid)
+                    .is_some_and(|am| has_worship_genres(&am.genres))
+            });
+
+        let mut eff_min_fol = 0i64;
+        let mut eff_min_pop = 0i64;
+        if opts.peer_scale {
+            if let Some(&min_f) = seed_followers.iter().min() {
+                if min_f >= 50_000 {
+                    eff_min_fol = ((min_f as f64 * 0.008) as i64).clamp(5_000, 75_000);
+                } else {
+                    eff_min_fol = 250;
+                }
+            } else {
+                eff_min_fol = 250;
+            }
+            if let Some(&min_p) = seed_alb_pops.iter().min()
+                && min_p >= 35
+            {
+                eff_min_pop = ((min_p as f64 * 0.38) as i64).clamp(16, 28);
+            }
+        }
+
+        let has_year_filter = opts.release_year_min.is_some() || opts.release_year_max.is_some();
+        let lp_k = self.album_lp_ids.len().min(
+            (opts.limit * 45).max(if has_year_filter || vibe_dec_range.is_some() {
+                3000
+            } else {
+                900
+            }),
+        );
+        let raw_lp_keys = self.album_lp_ann.search_candidates(&query, lp_k)?;
+        let main_idxs: Vec<usize> = raw_lp_keys
+            .into_iter()
+            .filter_map(|k| self.album_lp_to_main_idx.get(k).copied().flatten())
+            .collect();
+        let raw_scores = self.album_emb.dot_subset(&main_idxs, &query);
+        let mut pairs: Vec<(usize, f32)> = main_idxs.into_iter().zip(raw_scores).collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(lp_k);
+        let (idxs, base_scores): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
+
+        if idxs.is_empty() {
+            return Ok(AlbumRecommendationResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds: unresolved,
+                albums: Vec::new(),
+            });
+        }
+
+        let mut cand_embs: Option<Vec<Vec<f32>>> = None;
+        let mut scores = if pos.len() > 1 || !neg.is_empty() {
+            let embs = self.album_emb.get_rows(&idxs);
+            let s = self.score_multi_and_neg(
+                &base_scores,
+                &embs,
+                &pos,
+                &neg,
+                opts.lse_temp,
+                0.65,
+                0.12,
+            );
+            cand_embs = Some(embs);
+            s
+        } else {
+            base_scores
+        };
+
+        if opts.peer_scale && studio_lp_mode {
+            for (j, &raw_idx) in idxs.iter().enumerate() {
+                if let Some(am) = self.metadata.get_album(&self.album_ids[raw_idx]) {
+                    if let Some(pop) = am.popularity {
+                        scores[j] += 0.040 * (pop as f32 / 100.0);
+                    }
+                    if let Some(acc) = am.acclaim {
+                        scores[j] += 0.032 * (acc as f32);
+                    }
+                    let (_, had_ed) = normalize_title_stem(&am.title);
+                    if had_ed {
+                        scores[j] -= 0.015;
+                    }
+                    if !seed_musicology.is_empty() {
+                        scores[j] += 0.045 * musicology_overlap(&seed_musicology, am.musicology.as_ref());
+                    }
+                    if let Some((dec_lo, dec_hi)) = vibe_dec_range
+                        && let Some(yr) = am.release_year
+                    {
+                        if yr >= dec_lo && yr <= dec_hi {
+                            scores[j] += 0.055;
+                        } else if yr < dec_lo - 4 || yr > dec_hi + 4 {
+                            scores[j] -= 0.050;
+                        }
+                    }
+                }
+            }
+        }
+
+        let collect = |strict: bool| -> Vec<AlbumItem> {
+            let mut pre_pos: Vec<usize> = Vec::new();
+            for (pos_j, &raw_idx) in idxs.iter().enumerate() {
+                let aid = &self.album_ids[raw_idx];
+                if excluded.contains(aid) {
+                    continue;
+                }
+                let Some(am) = self.metadata.get_album(aid) else {
+                    continue;
+                };
+                if let Some(ref c) = am.canonical_album_id
+                    && excluded.contains(c)
+                {
+                    continue;
+                }
+                if let Some(ref allowed) = allowed_types
+                    && let Some(ref at) = am.album_type
+                    && !allowed.contains(&at.to_lowercase())
+                {
+                    continue;
+                }
+                if opts.min_tracks > 0
+                    && let Some(tt) = am.total_tracks
+                    && tt < opts.min_tracks
+                {
+                    continue;
+                }
+                if let Some(yr_min) = opts.release_year_min
+                    && am.release_year.is_none_or(|y| y < yr_min)
+                {
+                    continue;
+                }
+                if let Some(yr_max) = opts.release_year_max
+                    && am.release_year.is_none_or(|y| y > yr_max)
+                {
+                    continue;
+                }
+                if opts.exclude_seed_artists
+                    && am.artist_ids.iter().any(|a| seed_artist_ids.contains(a))
+                {
+                    continue;
+                }
+                if is_placeholder_name(&am.artist) || is_non_music_title(&am.title) {
+                    continue;
+                }
+                if strict {
+                    if studio_lp_mode && is_compilation_or_archival(&am.title) {
+                        continue;
+                    }
+                    if suppress_worship && has_worship_genres(&am.genres) {
+                        continue;
+                    }
+                    if eff_min_pop > 0 && am.popularity.unwrap_or(0) < eff_min_pop {
+                        continue;
+                    }
+                    if eff_min_fol > 0
+                        && let Some(prim) = am.artist_ids.first()
+                        && let Some(artm) = self.metadata.get_artist(prim)
+                        && artm.followers_total.unwrap_or(0) < eff_min_fol
+                    {
+                        continue;
+                    }
+                }
+                pre_pos.push(pos_j);
+            }
+
+            pre_pos.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            let mmr_pool = pre_pos.len().min((opts.limit * 8).max(160));
+            pre_pos.truncate(mmr_pool);
+
+            let ordered_pos: Vec<(usize, f32)> = if opts.diversity > 0.0 && pre_pos.len() > 1 {
+                let sub_scores: Vec<f32> = pre_pos.iter().map(|&p| scores[p]).collect();
+                let sub_embs: Vec<Vec<f32>> = if let Some(ref embs) = cand_embs {
+                    pre_pos.iter().map(|&p| embs[p].clone()).collect()
+                } else {
+                    let sub_idxs: Vec<usize> = pre_pos.iter().map(|&p| idxs[p]).collect();
+                    self.album_emb.get_rows(&sub_idxs)
+                };
+                let (sel_local, sel_sc) = Self::mmr_select_indices(
+                    &sub_scores,
+                    &sub_embs,
+                    opts.diversity,
+                    pre_pos.len(),
+                );
+                sel_local
+                    .into_iter()
+                    .zip(sel_sc)
+                    .map(|(li, sc)| (pre_pos[li], sc))
+                    .collect()
+            } else {
+                pre_pos.into_iter().map(|p| (p, scores[p])).collect()
+            };
+
+            let mut out = Vec::with_capacity(opts.limit);
+            let mut art_counts: HashMap<String, usize> = HashMap::new();
+            let mut seen_stems: HashSet<(String, String)> = HashSet::new();
+            let mut seen_canon: HashSet<String> = HashSet::new();
+            let mut accepted_arts: Vec<String> = Vec::new();
+            let mut related_slots = 0usize;
+
+            for (pos_j, eff_sc) in ordered_pos {
+                if out.len() >= opts.limit {
+                    break;
+                }
+                let aid = &self.album_ids[idxs[pos_j]];
+                let Some(am) = self.metadata.get_album(aid) else {
+                    continue;
+                };
+                let canon = am.canonical_album_id.as_deref().unwrap_or(aid);
+                if opts.deduplicate_editions && seen_canon.contains(canon) {
+                    continue;
+                }
+                let prim_art = am.artist_ids.first().cloned().unwrap_or_default();
+                let (stem, _) = normalize_title_stem(&am.title);
+                if opts.deduplicate_editions
+                    && !stem.is_empty()
+                    && seen_stems.contains(&(prim_art.clone(), stem.clone()))
+                {
+                    continue;
+                }
+                if opts.max_per_artist > 0
+                    && !prim_art.is_empty()
+                    && art_counts.get(&prim_art).copied().unwrap_or(0) >= opts.max_per_artist
+                {
+                    continue;
+                }
+                if !prim_art.is_empty() {
+                    let mut is_alias = false;
+                    let mut is_rel = false;
+                    for prev in &accepted_arts {
+                        if prev != &prim_art {
+                            if self.artist_graph.is_self_alias(prev, &prim_art) {
+                                is_alias = true;
+                                break;
+                            }
+                            if self.artist_graph.is_related_project(prev, &prim_art) {
+                                is_rel = true;
+                            }
+                        }
+                    }
+                    if is_alias || (is_rel && related_slots >= 1) {
+                        continue;
+                    }
+                    if is_rel {
+                        related_slots += 1;
+                    }
+                }
+
+                seen_canon.insert(canon.to_string());
+                if !stem.is_empty() {
+                    seen_stems.insert((prim_art.clone(), stem));
+                }
+                if !prim_art.is_empty() {
+                    *art_counts.entry(prim_art.clone()).or_insert(0) += 1;
+                    accepted_arts.push(prim_art);
+                }
+
+                let display_title = if studio_lp_mode {
+                    clean_album_display_title(&am.title)
+                } else {
+                    am.title.clone()
+                };
+                out.push(AlbumItem {
+                    album_id: aid.clone(),
+                    title: display_title,
+                    artist: am.artist.clone(),
+                    artist_ids: am.artist_ids.clone(),
+                    album_type: am.album_type.clone(),
+                    total_tracks: am.total_tracks,
+                    release_year: am.release_year,
+                    label: am.label.clone(),
+                    cohesion: am.cohesion,
+                    score: (eff_sc * 100_000.0).round() / 100_000.0,
+                });
+            }
+            out
+        };
+
+        let mut albums = collect(true);
+        if albums.len() < opts.limit {
+            let relaxed = collect(false);
+            let have: HashSet<String> = albums.iter().map(|a| a.album_id.clone()).collect();
+            for item in relaxed {
+                if albums.len() >= opts.limit {
+                    break;
+                }
+                if !have.contains(&item.album_id) {
+                    albums.push(item);
+                }
+            }
+        }
+
+        Ok(AlbumRecommendationResponse {
+            model_version: self.model_version.clone(),
+            resolved_seeds: resolved_info,
+            unresolved_seeds: unresolved,
+            albums,
+        })
+    }
+
+    pub fn recommend_artists(
+        &self,
+        seeds: &[SeedSpec],
+        cold_tracks: &[ColdTrackSeed],
+        opts: &ArtistRecommendOptions,
+    ) -> Result<ArtistRecommendationResponse> {
+        let (query_opt, pos, neg, resolved_info, unresolved) =
+            self.resolve_all_seeds(seeds, cold_tracks);
+        let Some(query) = query_opt else {
+            return Ok(ArtistRecommendationResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds: unresolved,
+                artists: Vec::new(),
+            });
+        };
+
+        let mut excluded: HashSet<String> = HashSet::new();
+        let mut seed_artist_ids: Vec<String> = Vec::new();
+        let mut seed_followers: Vec<i64> = Vec::new();
+        let mut seed_pops: Vec<i64> = Vec::new();
+        let mut seed_genres_exact: HashSet<String> = HashSet::new();
+        let mut seed_genre_tokens: HashSet<String> = HashSet::new();
+        let mut seed_musicology: HashMap<String, f64> = HashMap::new();
+
+        for ex in &opts.exclude_artist_ids {
+            excluded.insert(ex.clone());
+            if let Some(c) = self.resolve_artist_id(ex) {
+                excluded.insert(c);
+            }
+        }
+        let add_genres = |genres: &[String],
+                          exact: &mut HashSet<String>,
+                          tokens: &mut HashSet<String>| {
+            for g in genres {
+                let gl = g.trim().to_lowercase();
+                if gl.is_empty() {
+                    continue;
+                }
+                exact.insert(gl.clone());
+                for w in gl.replace('-', " ").split_whitespace() {
+                    if w.len() >= 3 && !matches!(w, "pop" | "new" | "the" | "and" | "modern") {
+                        tokens.insert(w.to_string());
+                    }
+                }
+            }
+        };
+
+        for rs in pos.iter().chain(neg.iter()) {
+            let is_pos = rs.weight > 0.0;
+            if let Some(ref rid) = rs.resolved_entity_id {
+                let target_aid = match rs.seed_type {
+                    SeedType::Artist | SeedType::ColdTrack => {
+                        excluded.insert(rid.clone());
+                        Some(rid.clone())
+                    }
+                    SeedType::Album => self
+                        .metadata
+                        .get_album(rid)
+                        .and_then(|a| a.artist_ids.first().cloned()),
+                    SeedType::Track => self
+                        .metadata
+                        .get_track(rid)
+                        .and_then(|t| t.artist_ids.first().cloned()),
+                    _ => None,
+                };
+                if let Some(aid) = target_aid {
+                    seed_artist_ids.push(aid.clone());
+                    if is_pos && let Some(am) = self.metadata.get_artist(&aid) {
+                        if let Some(f) = am.followers_total {
+                            seed_followers.push(f);
+                        }
+                        if let Some(p) = am.popularity {
+                            seed_pops.push(p);
+                        }
+                        add_genres(&am.genres, &mut seed_genres_exact, &mut seed_genre_tokens);
+                        if let Some(ref mus) = am.musicology {
+                            for (k, &v) in mus {
+                                *seed_musicology.entry(k.clone()).or_insert(0.0) += v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut eff_min_fol = opts.min_followers;
+        let mut eff_min_pop = 0i64;
+        let mut min_prim_tracks = 0i64;
+        if opts.peer_scale {
+            if let Some(&ref_fol) = seed_followers.iter().min() {
+                if ref_fol >= 50_000 {
+                    eff_min_fol = eff_min_fol
+                        .max(((ref_fol as f64 * 0.02) as i64).clamp(10_000, 150_000));
+                    min_prim_tracks = 8;
+                } else {
+                    eff_min_fol = eff_min_fol.max(250);
+                    min_prim_tracks = 5;
+                }
+            } else {
+                eff_min_fol = eff_min_fol.max(250);
+            }
+            if let Some(&min_p) = seed_pops.iter().min()
+                && min_p >= 42
+            {
+                eff_min_pop = ((min_p as f64 * 0.45) as i64).clamp(20, 35);
+            }
+        }
+
+        let cand_k = self.artist_ids.len().min(
+            if eff_min_fol > 0 || eff_min_pop > 0 || min_prim_tracks > 0 {
+                (opts.limit * 60).max(1200)
+            } else {
+                (opts.limit * 10).max(1200)
+            },
+        );
+        let (idxs, base_scores) =
+            self.search_ann(&query, &self.artist_emb, &self.artist_ann, cand_k)?;
+        if idxs.is_empty() {
+            return Ok(ArtistRecommendationResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds: unresolved,
+                artists: Vec::new(),
+            });
+        }
+
+        let mut cand_embs: Option<Vec<Vec<f32>>> = None;
+        let mut scores = if pos.len() > 1 || !neg.is_empty() {
+            let embs = self.artist_emb.get_rows(&idxs);
+            let s = self.score_multi_and_neg(
+                &base_scores,
+                &embs,
+                &pos,
+                &neg,
+                opts.lse_temp,
+                0.65,
+                0.12,
+            );
+            cand_embs = Some(embs);
+            s
+        } else {
+            base_scores
+        };
+
+        if opts.peer_scale
+            && (!seed_pops.is_empty() || !seed_genre_tokens.is_empty() || !seed_musicology.is_empty())
+        {
+            for (j, &raw_idx) in idxs.iter().enumerate() {
+                if let Some(am) = self.metadata.get_artist(&self.artist_ids[raw_idx]) {
+                    if let Some(ap) = am.popularity {
+                        scores[j] += 0.030 * ((ap as f32).min(65.0) / 65.0);
+                    }
+                    if let Some(acc) = am.acclaim {
+                        scores[j] += 0.032 * (acc as f32);
+                    }
+                    if !seed_musicology.is_empty() {
+                        scores[j] += 0.045 * musicology_overlap(&seed_musicology, am.musicology.as_ref());
+                    }
+                    if !seed_genre_tokens.is_empty() && !am.genres.is_empty() {
+                        let mut c_ex = HashSet::new();
+                        let mut c_tk = HashSet::new();
+                        add_genres(&am.genres, &mut c_ex, &mut c_tk);
+                        let denom_ex = seed_genres_exact.len().min(c_ex.len()).max(1) as f32;
+                        let ex_ov = seed_genres_exact.intersection(&c_ex).count() as f32 / denom_ex;
+                        let denom_tk = seed_genre_tokens.len().min(c_tk.len()).max(1) as f32;
+                        let tk_ov = seed_genre_tokens.intersection(&c_tk).count() as f32 / denom_tk;
+                        scores[j] += 0.035 * ex_ov + 0.025 * tk_ov;
+                    }
+                }
+            }
+        }
+
+        let max_related = if opts.limit <= 6 { 1usize } else { 2usize };
+
+        let collect = |strict: bool| -> Vec<ArtistItem> {
+            let mut pre_pos = Vec::new();
+            for (pos_j, &raw_idx) in idxs.iter().enumerate() {
+                let aid = &self.artist_ids[raw_idx];
+                if excluded.contains(aid) {
+                    continue;
+                }
+                if seed_artist_ids
+                    .iter()
+                    .any(|s| self.artist_graph.is_self_alias(s, aid))
+                {
+                    continue;
+                }
+                let Some(am) = self.metadata.get_artist(aid) else {
+                    continue;
+                };
+                if is_placeholder_name(&am.name) || is_non_music_title(&am.name) {
+                    continue;
+                }
+                if strict {
+                    if eff_min_fol > 0 && am.followers_total.unwrap_or(0) < eff_min_fol {
+                        continue;
+                    }
+                    if eff_min_pop > 0 && am.popularity.unwrap_or(0) < eff_min_pop {
+                        continue;
+                    }
+                    if min_prim_tracks > 0 && am.primary_track_count.unwrap_or(0) < min_prim_tracks
+                    {
+                        continue;
+                    }
+                }
+                pre_pos.push(pos_j);
+            }
+
+            pre_pos.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            let mmr_pool = pre_pos.len().min((opts.limit * 8).max(160));
+            pre_pos.truncate(mmr_pool);
+
+            let ordered_pos: Vec<(usize, f32)> = if opts.diversity > 0.0 && pre_pos.len() > 1 {
+                let sub_scores: Vec<f32> = pre_pos.iter().map(|&p| scores[p]).collect();
+                let sub_embs: Vec<Vec<f32>> = if let Some(ref embs) = cand_embs {
+                    pre_pos.iter().map(|&p| embs[p].clone()).collect()
+                } else {
+                    let sub_idxs: Vec<usize> = pre_pos.iter().map(|&p| idxs[p]).collect();
+                    self.artist_emb.get_rows(&sub_idxs)
+                };
+                let (sel_local, sel_sc) = Self::mmr_select_indices(
+                    &sub_scores,
+                    &sub_embs,
+                    opts.diversity,
+                    pre_pos.len(),
+                );
+                sel_local
+                    .into_iter()
+                    .zip(sel_sc)
+                    .map(|(li, sc)| (pre_pos[li], sc))
+                    .collect()
+            } else {
+                pre_pos.into_iter().map(|p| (p, scores[p])).collect()
+            };
+
+            let mut out = Vec::with_capacity(opts.limit);
+            let mut seen_names: HashSet<String> = HashSet::new();
+            let mut accepted_ids: Vec<String> = Vec::new();
+            let mut related_slots = 0usize;
+
+            for (pos_j, eff_sc) in ordered_pos {
+                if out.len() >= opts.limit {
+                    break;
+                }
+                let aid = &self.artist_ids[idxs[pos_j]];
+                let Some(am) = self.metadata.get_artist(aid) else {
+                    continue;
+                };
+                let nk = am.name.trim().to_lowercase();
+                if seen_names.contains(&nk) {
+                    continue;
+                }
+                let mut is_alias = false;
+                let mut is_rel = false;
+                for prev in accepted_ids.iter().chain(seed_artist_ids.iter()) {
+                    if prev != aid {
+                        if self.artist_graph.is_self_alias(prev, aid) {
+                            is_alias = true;
+                            break;
+                        }
+                        if self.artist_graph.is_related_project(prev, aid) {
+                            is_rel = true;
+                        }
+                    }
+                }
+                if is_alias || (is_rel && related_slots >= max_related) {
+                    continue;
+                }
+                if is_rel {
+                    related_slots += 1;
+                }
+
+                seen_names.insert(nk);
+                accepted_ids.push(aid.clone());
+                out.push(ArtistItem {
+                    artist_id: aid.clone(),
+                    name: am.name.clone(),
+                    genres: am.genres.clone(),
+                    followers: am.followers_total,
+                    score: (eff_sc * 100_000.0).round() / 100_000.0,
+                });
+            }
+            out
+        };
+
+        let mut artists = collect(true);
+        if artists.len() < opts.limit {
+            let relaxed = collect(false);
+            let have: HashSet<String> = artists.iter().map(|a| a.artist_id.clone()).collect();
+            for item in relaxed {
+                if artists.len() >= opts.limit {
+                    break;
+                }
+                if !have.contains(&item.artist_id) {
+                    artists.push(item);
+                }
+            }
+        }
+
+        Ok(ArtistRecommendationResponse {
+            model_version: self.model_version.clone(),
+            resolved_seeds: resolved_info,
+            unresolved_seeds: unresolved,
+            artists,
+        })
+    }
+}

@@ -1,0 +1,296 @@
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use tacet_rec::{
+    AlbumRecommendOptions, ArtistRecommendOptions, ColdTrackSeed, RecommenderEngine, SeedSpec,
+    SeedType, TrackRecommendOptions,
+};
+
+#[derive(Deserialize)]
+struct GoldenFixture {
+    ids: HashMap<String, String>,
+    math: GoldenMath,
+    vibe: GoldenVibe,
+    acarec: GoldenAcaRec,
+    queries: GoldenQueries,
+}
+
+#[derive(Deserialize)]
+struct GoldenMath {
+    track_emb_0_first16: Vec<f32>,
+    track_emb_0_dot_subset: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct GoldenVibe {
+    rainy_day_tokyo_jazz_cafe_first16: Vec<f32>,
+    warm_cooking_dinner_groove_first16: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct GoldenAcaRec {
+    radiohead_acoustic_first16: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct GoldenQueries {
+    similar_artists_fishmans: Vec<String>,
+    similar_albums_alb0: Vec<String>,
+    similar_tracks_trk0: Vec<String>,
+    vibe_tokyo_jazz: Vec<String>,
+    khr_plus_groove: Vec<String>,
+    rh_minus_khr: Vec<String>,
+}
+
+fn lite_bundle_path() -> Option<PathBuf> {
+    let p = PathBuf::from("/Users/nchapman/Code/music-recommender/artifacts/v8_2_lite/model");
+    if p.join("metadata.sqlite").exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn golden_parity_v8_2_lite() {
+    let Some(bundle_path) = lite_bundle_path() else {
+        eprintln!("Skipping golden_parity_v8_2_lite: local v8_2_lite bundle not present");
+        return;
+    };
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/golden_v8_2_lite.json");
+    let fixture: GoldenFixture =
+        serde_json::from_str(&std::fs::read_to_string(&fixture_path).expect("fixture")).unwrap();
+
+    let eng = RecommenderEngine::load(&bundle_path).expect("load v8_2_lite");
+    eprintln!("Loaded stats: {:?}", eng.stats());
+    assert_eq!(eng.model_version, "v8.2-lite");
+
+    // 1. Exact NF4 embedding & dot_subset parity
+    let v0 = eng.track_embedding(0);
+    for (i, (&got, &want)) in v0
+        .iter()
+        .take(16)
+        .zip(fixture.math.track_emb_0_first16.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 1e-4,
+            "track_emb[0][{i}] mismatch: got={got} want={want}"
+        );
+    }
+    let dots = eng.track_dot_subset(&[0, 1, 2, 10, 100, 1234], &v0);
+    for (i, (&got, &want)) in dots
+        .iter()
+        .zip(fixture.math.track_emb_0_dot_subset.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 1e-4,
+            "dot_subset[{i}] mismatch: got={got} want={want}"
+        );
+    }
+
+    // 2. Exact ONNX Vibe parity
+    let vibe_tokyo = eng.encode_vibe("rainy day tokyo jazz cafe").expect("vibe");
+    for (i, (&got, &want)) in vibe_tokyo
+        .iter()
+        .take(16)
+        .zip(fixture.vibe.rainy_day_tokyo_jazz_cafe_first16.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 1e-2,
+            "vibe tokyo[{i}] mismatch: got={got} want={want}"
+        );
+    }
+    let vibe_groove = eng
+        .encode_vibe("warm cooking dinner groove")
+        .expect("vibe groove");
+    for (i, (&got, &want)) in vibe_groove
+        .iter()
+        .take(16)
+        .zip(fixture.vibe.warm_cooking_dinner_groove_first16.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 1e-2,
+            "vibe groove[{i}] mismatch: got={got} want={want}"
+        );
+    }
+
+    // 3. Exact ONNX ACARec parity
+    let rh = &fixture.ids["radiohead"];
+    let mut af = HashMap::new();
+    af.insert("tempo".to_string(), 88.0);
+    af.insert("energy".to_string(), 0.25);
+    af.insert("valence".to_string(), 0.30);
+    af.insert("danceability".to_string(), 0.35);
+    af.insert("acousticness".to_string(), 0.85);
+    let ac = eng
+        .predict_cold_track(&ColdTrackSeed {
+            artist_id: Some(rh.clone()),
+            artist_name: None,
+            title: Some("Acoustic Test Ballad (Acoustic)".to_string()),
+            genres: vec!["art rock".to_string(), "alternative rock".to_string()],
+            duration_ms: Some(240_000.0),
+            release_year: None,
+            explicit: Some(false),
+            audio_features: Some(af),
+            weight: 1.0,
+        })
+        .expect("acarec")
+        .expect("acarec some");
+    assert_eq!(ac.1, "artist_catalog_attention");
+    for (i, (&got, &want)) in ac
+        .0
+        .iter()
+        .take(16)
+        .zip(fixture.acarec.radiohead_acoustic_first16.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - want).abs() < 1e-3,
+            "acarec[{i}] mismatch: got={got} want={want}"
+        );
+    }
+
+    // 4. End-to-end recommendation parity checks
+    let fish = &fixture.ids["fishmans"];
+    let khr = &fixture.ids["khruangbin"];
+    let trk0 = &fixture.ids["trk0"];
+    let alb0 = &fixture.ids["alb0"];
+    assert_eq!(eng.resolve_artist_id("Fishmans").as_deref(), Some(fish.as_str()));
+
+    let overlap = |a: &[String], b: &[String]| -> usize {
+        let sa: HashSet<&str> = a.iter().map(String::as_str).collect();
+        let sb: HashSet<&str> = b.iter().map(String::as_str).collect();
+        sa.intersection(&sb).count()
+    };
+
+    let sim_art: Vec<String> = eng
+        .similar_artists(
+            fish,
+            &ArtistRecommendOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .artists
+        .into_iter()
+        .map(|a| a.artist_id)
+        .collect();
+    let art_ov = overlap(&sim_art, &fixture.queries.similar_artists_fishmans);
+    assert!(art_ov >= 7, "similar_artists overlap too low: {art_ov}/10");
+
+    let sim_alb: Vec<String> = eng
+        .similar_albums(
+            alb0,
+            &AlbumRecommendOptions {
+                limit: 10,
+                exclude_seed_artists: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .albums
+        .into_iter()
+        .map(|a| a.album_id)
+        .collect();
+    let alb_ov = overlap(&sim_alb, &fixture.queries.similar_albums_alb0);
+    assert!(alb_ov >= 7, "similar_albums overlap too low: {alb_ov}/10");
+
+    let sim_trk: Vec<String> = eng
+        .similar_tracks(
+            trk0,
+            &TrackRecommendOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .tracks
+        .into_iter()
+        .map(|t| t.track_id)
+        .collect();
+    let trk_ov = overlap(&sim_trk, &fixture.queries.similar_tracks_trk0);
+    assert!(trk_ov >= 8, "similar_tracks overlap too low: {trk_ov}/10");
+
+    let vibe_res: Vec<String> = eng
+        .recommend_tracks(
+            &[SeedSpec {
+                entity_type: SeedType::Mood,
+                value: "rainy day tokyo jazz cafe".to_string(),
+                weight: 1.0,
+            }],
+            &[],
+            &TrackRecommendOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .tracks
+        .into_iter()
+        .map(|t| t.track_id)
+        .collect();
+    let vibe_ov = overlap(&vibe_res, &fixture.queries.vibe_tokyo_jazz);
+    assert!(vibe_ov >= 8, "vibe_tokyo_jazz overlap too low: {vibe_ov}/10");
+
+    let mix_res: Vec<String> = eng
+        .recommend_tracks(
+            &[
+                SeedSpec {
+                    entity_type: SeedType::Artist,
+                    value: khr.clone(),
+                    weight: 1.0,
+                },
+                SeedSpec {
+                    entity_type: SeedType::Mood,
+                    value: "warm cooking dinner groove".to_string(),
+                    weight: 1.0,
+                },
+            ],
+            &[],
+            &TrackRecommendOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .tracks
+        .into_iter()
+        .map(|t| t.track_id)
+        .collect();
+    let mix_ov = overlap(&mix_res, &fixture.queries.khr_plus_groove);
+    assert!(mix_ov >= 7, "khr_plus_groove overlap too low: {mix_ov}/10");
+
+    let neg_res: Vec<String> = eng
+        .recommend_tracks(
+            &[
+                SeedSpec {
+                    entity_type: SeedType::Artist,
+                    value: rh.clone(),
+                    weight: 1.0,
+                },
+                SeedSpec {
+                    entity_type: SeedType::Artist,
+                    value: khr.clone(),
+                    weight: -2.0,
+                },
+            ],
+            &[],
+            &TrackRecommendOptions {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .tracks
+        .into_iter()
+        .map(|t| t.track_id)
+        .collect();
+    let neg_ov = overlap(&neg_res, &fixture.queries.rh_minus_khr);
+    assert!(neg_ov >= 7, "rh_minus_khr overlap too low: {neg_ov}/10");
+}

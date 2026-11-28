@@ -1,0 +1,246 @@
+use crate::error::{RecError, Result};
+use crate::math::{LLOYD_MAX_4BIT, dot_f32, l2_normalize_inplace, rht_forward, rht_inverse};
+use crate::npy::MmapNpy;
+use std::path::Path;
+
+pub enum EmbeddingTable {
+    Nf4(Nf4Table),
+    Int8(Int8Table),
+    Float32(Float32Table),
+}
+
+pub struct Nf4Table {
+    npy: MmapNpy,
+    signs: Vec<f32>,
+    lut: [f32; 16],
+    n_rows: usize,
+    dim: usize,
+}
+
+pub struct Int8Table {
+    npy: MmapNpy,
+    scales: Vec<f32>,
+    n_rows: usize,
+    dim: usize,
+}
+
+pub struct Float32Table {
+    data: Vec<f32>,
+    n_rows: usize,
+    dim: usize,
+}
+
+impl EmbeddingTable {
+    /// Auto-detects NF4 (`{prefix}_embeddings_nf4.npy`) or Int8 (`{prefix}_embeddings_i8.npy`).
+    pub fn load(model_dir: &Path, prefix: &str, rht_signs: Option<&[f32]>) -> Result<Self> {
+        let nf4_path = model_dir.join(format!("{prefix}_embeddings_nf4.npy"));
+        if nf4_path.exists() {
+            let signs = rht_signs.ok_or_else(|| {
+                RecError::Bundle(format!("rht_signs.npy required for {}", nf4_path.display()))
+            })?;
+            let npy = MmapNpy::open(&nf4_path)?;
+            if npy.header.shape.len() != 2 {
+                return Err(RecError::Bundle(format!(
+                    "expected 2D nf4 array in {}",
+                    nf4_path.display()
+                )));
+            }
+            let n_rows = npy.header.shape[0];
+            let packed_cols = npy.header.shape[1];
+            let dim = packed_cols * 2;
+            if dim != signs.len() {
+                return Err(RecError::Bundle(format!(
+                    "nf4 dim {dim} != rht_signs len {}",
+                    signs.len()
+                )));
+            }
+            let _ = npy.as_u8_slice()?;
+            let scale = 1.0f32 / (dim as f32).sqrt();
+            let mut lut = [0.0f32; 16];
+            for i in 0..16 {
+                lut[i] = LLOYD_MAX_4BIT[i] * scale;
+            }
+            return Ok(Self::Nf4(Nf4Table {
+                npy,
+                signs: signs.to_vec(),
+                lut,
+                n_rows,
+                dim,
+            }));
+        }
+
+        let i8_path = model_dir.join(format!("{prefix}_embeddings_i8.npy"));
+        let sc_path = model_dir.join(format!("{prefix}_scales.npy"));
+        if i8_path.exists() && sc_path.exists() {
+            let npy = MmapNpy::open(&i8_path)?;
+            if npy.header.shape.len() != 2 {
+                return Err(RecError::Bundle(format!(
+                    "expected 2D i8 array in {}",
+                    i8_path.display()
+                )));
+            }
+            let n_rows = npy.header.shape[0];
+            let dim = npy.header.shape[1];
+            let _ = npy.as_i8_slice()?;
+            let scales = MmapNpy::open(&sc_path)?.to_f32_vec()?;
+            if scales.len() != n_rows {
+                return Err(RecError::Bundle(format!(
+                    "scales len {} != n_rows {n_rows}",
+                    scales.len()
+                )));
+            }
+            return Ok(Self::Int8(Int8Table {
+                npy,
+                scales,
+                n_rows,
+                dim,
+            }));
+        }
+
+        let f32_path = model_dir.join(format!("{prefix}_embeddings.npy"));
+        if f32_path.exists() {
+            let npy = MmapNpy::open(&f32_path)?;
+            if npy.header.shape.len() != 2 {
+                return Err(RecError::Bundle(format!(
+                    "expected 2D float array in {}",
+                    f32_path.display()
+                )));
+            }
+            let n_rows = npy.header.shape[0];
+            let dim = npy.header.shape[1];
+            let data = npy.to_f32_vec()?;
+            return Ok(Self::Float32(Float32Table { data, n_rows, dim }));
+        }
+
+        Err(RecError::Bundle(format!(
+            "no embedding table found for prefix '{prefix}' in {}",
+            model_dir.display()
+        )))
+    }
+
+    pub fn n_rows(&self) -> usize {
+        match self {
+            Self::Nf4(t) => t.n_rows,
+            Self::Int8(t) => t.n_rows,
+            Self::Float32(t) => t.n_rows,
+        }
+    }
+
+    pub fn dim(&self) -> usize {
+        match self {
+            Self::Nf4(t) => t.dim,
+            Self::Int8(t) => t.dim,
+            Self::Float32(t) => t.dim,
+        }
+    }
+
+    pub fn get_row(&self, idx: usize) -> Vec<f32> {
+        match self {
+            Self::Nf4(t) => t.get_row(idx),
+            Self::Int8(t) => t.get_row(idx),
+            Self::Float32(t) => t.get_row(idx),
+        }
+    }
+
+    pub fn get_rows(&self, idxs: &[usize]) -> Vec<Vec<f32>> {
+        idxs.iter().map(|&i| self.get_row(i)).collect()
+    }
+
+    /// Exact dot product against `q_vec` for a subset of rows.
+    /// For NF4, rotates `q_vec` once and dots directly in rotated space (zero FWHT on rows).
+    pub fn dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
+        match self {
+            Self::Nf4(t) => t.dot_subset(idxs, q_vec),
+            Self::Int8(t) => t.dot_subset(idxs, q_vec),
+            Self::Float32(t) => t.dot_subset(idxs, q_vec),
+        }
+    }
+}
+
+impl Nf4Table {
+    fn get_row(&self, idx: usize) -> Vec<f32> {
+        let bytes = self.npy.as_u8_slice().expect("validated u8");
+        let cols = self.dim / 2;
+        let row = &bytes[idx * cols..(idx + 1) * cols];
+        let mut rot = vec![0.0f32; self.dim];
+        for (j, &b) in row.iter().enumerate() {
+            rot[2 * j] = self.lut[((b >> 4) & 0x0F) as usize];
+            rot[2 * j + 1] = self.lut[(b & 0x0F) as usize];
+        }
+        let mut vec = rht_inverse(&rot, &self.signs);
+        l2_normalize_inplace(&mut vec);
+        vec
+    }
+
+    fn dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
+        if idxs.is_empty() {
+            return Vec::new();
+        }
+        let bytes = self.npy.as_u8_slice().expect("validated u8");
+        let cols = self.dim / 2;
+        let q_rot = rht_forward(q_vec, &self.signs);
+        let mut out = Vec::with_capacity(idxs.len());
+        for &idx in idxs {
+            let row = &bytes[idx * cols..(idx + 1) * cols];
+            let mut dot = 0.0f32;
+            let mut norm_sq = 0.0f32;
+            for (j, &b) in row.iter().enumerate() {
+                let v_hi = self.lut[((b >> 4) & 0x0F) as usize];
+                let v_lo = self.lut[(b & 0x0F) as usize];
+                dot += v_hi * q_rot[2 * j] + v_lo * q_rot[2 * j + 1];
+                norm_sq += v_hi * v_hi + v_lo * v_lo;
+            }
+            let norm = norm_sq.max(1e-16).sqrt();
+            out.push(dot / norm);
+        }
+        out
+    }
+}
+
+impl Int8Table {
+    fn get_row(&self, idx: usize) -> Vec<f32> {
+        let data = self.npy.as_i8_slice().expect("validated i8");
+        let row = &data[idx * self.dim..(idx + 1) * self.dim];
+        let mult = self.scales[idx] / 127.0f32;
+        row.iter().map(|&v| (v as f32) * mult).collect()
+    }
+
+    fn dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
+        let data = self.npy.as_i8_slice().expect("validated i8");
+        let mut out = Vec::with_capacity(idxs.len());
+        for &idx in idxs {
+            let row = &data[idx * self.dim..(idx + 1) * self.dim];
+            let mut s0 = 0.0f32;
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut s3 = 0.0f32;
+            let mut j = 0usize;
+            while j + 4 <= self.dim {
+                s0 += (row[j] as f32) * q_vec[j];
+                s1 += (row[j + 1] as f32) * q_vec[j + 1];
+                s2 += (row[j + 2] as f32) * q_vec[j + 2];
+                s3 += (row[j + 3] as f32) * q_vec[j + 3];
+                j += 4;
+            }
+            let mut acc = (s0 + s1) + (s2 + s3);
+            while j < self.dim {
+                acc += (row[j] as f32) * q_vec[j];
+                j += 1;
+            }
+            out.push(acc * (self.scales[idx] / 127.0f32));
+        }
+        out
+    }
+}
+
+impl Float32Table {
+    fn get_row(&self, idx: usize) -> Vec<f32> {
+        self.data[idx * self.dim..(idx + 1) * self.dim].to_vec()
+    }
+
+    fn dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
+        idxs.iter()
+            .map(|&idx| dot_f32(&self.data[idx * self.dim..(idx + 1) * self.dim], q_vec))
+            .collect()
+    }
+}
