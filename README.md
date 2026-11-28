@@ -90,14 +90,14 @@ All entity IDs are canonical **MusicBrainz IDs (MBIDs)**, with automatic resolut
 | `GET /health` | Liveness check (`200 OK`) |
 | `GET /ready` | Readiness check + bundle metadata & entity counts |
 | `GET /v1/genres` | List all supported genre tags |
-| `GET /v1/resolve?type={track\|album\|artist}&q=...` | Resolve a name, MBID, or ISRC to canonical MBID + metadata |
+| `POST /v1/resolve` | Batch-resolve up to 200 names, MBIDs, or ISRCs (`{"queries":[{"type":"artist","value":"..."}]}`) |
 | `GET /v1/similar/tracks?id=...&limit=20` | Tracks similar to a seed track (MBID or ISRC) |
 | `GET /v1/similar/albums?id=...&limit=20` | Albums similar to a seed album MBID |
 | `GET /v1/similar/artists?id=...&limit=20` | Artists similar to a seed artist (MBID or name) |
-| `POST /v1/recommend/tracks` | Multi-seed track recommendations (tracks, albums, artists, genres, moods, negative weights, diversity, novelty) |
+| `POST /v1/recommend/tracks` | Multi-seed track recommendations (tracks, albums, artists, genres, moods, inline `coldTracks`, negative weights, diversity, novelty) |
 | `POST /v1/recommend/albums` | Multi-seed album recommendations |
 | `POST /v1/recommend/artists` | Multi-seed artist recommendations |
-| `POST /v1/recommend/next` | Next-track continuation from a queue of track IDs + optional inline `coldTracks` (ACARec) |
+| `POST /v1/recommend/next` | Next-track continuation from `recentTracks` + `skippedTracks` |
 
 ### Examples
 
