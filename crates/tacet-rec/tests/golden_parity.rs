@@ -43,9 +43,15 @@ struct GoldenQueries {
 }
 
 fn lite_bundle_path() -> Option<PathBuf> {
-    let p = PathBuf::from("/Users/nchapman/Code/music-recommender/artifacts/v8_2_lite/model");
-    if p.join("metadata.sqlite").exists() {
-        Some(p)
+    let env_dir = std::env::var("TACET_V8_2_LITE_DIR").ok()?;
+    let p = PathBuf::from(env_dir);
+    let m = if p.join("model").exists() {
+        p.join("model")
+    } else {
+        p
+    };
+    if m.join("metadata.sqlite").exists() {
+        Some(m)
     } else {
         None
     }

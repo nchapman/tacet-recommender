@@ -1,41 +1,147 @@
-# tacet-recommender
+# Tacet Recommender
 
-Pure-Rust music recommendation library (`tacet-rec`) and stateless HTTP server (`tacet-rec-server`) for compact Tacet `v8.2` bundles (`v8.2-full` and `v8.2-lite`).
+A fast, stateless, pure-Rust music recommendation engine and HTTP server built on **MusicBrainz-native** embeddings.
+
+Supports track, album, and artist similarity, multi-seed playlists with positive/negative weights, natural-language **vibe / mood search**, calibrated artist + vibe steering, diversity (MMR) & novelty controls, and cold-start track projection via **ACARec**.
+
+- **Zero Python at runtime** — single native Rust binary + `mmap`-backed bundle.
+- **Stateless & read-only** — zero user accounts, zero PII, zero mutable database state.
+- **Sub-20 ms p50** over HTTP on CPU (`1.6 ms` track playlist, `5.3 ms` artist similarity, `13–16 ms` vibe/steering).
+
+---
 
 ## Architecture
-- **100% stateless & read-only** — no user/PII database, no Python runtime.
-- **Unified compact bundle format** (`metadata.sqlite` + memory-mapped `i8`/`NF4` Hadamard embeddings + 1-bit `B1` USearch HNSW + ONNX `vibe_encoder_int8.onnx` / `vibe_head.onnx` / `acarec_audio.onnx`).
-- **Workspace crates**:
-  - `crates/tacet-rec` — embeddable Rust library
-  - `crates/tacet-rec-server` — Axum HTTP server
 
-## Quick Start
+- **Shared 512-d MusicBrainz embedding space**: tracks (recording MBIDs), albums (release-group MBIDs), artists (artist MBIDs), and genres live in a unified normalized vector space trained from large-scale playlist co-occurrence crawled across public music services combined with MusicBrainz catalog and artist-relationship metadata.
+- **Two-stage binary + quantized retrieval**:
+  1. **Candidate generation**: 1-bit Randomized Hadamard Transform (`B1 + RHT`) HNSW graphs (`usearch`, memory-mapped) for fast Hamming candidate retrieval.
+  2. **Exact reranking**: memory-mapped per-row `int8` (`v8.2-full`) or `NF4 + RHT` 4-bit NormalFloat (`v8.2-lite`) embeddings with single-pass zero-FWHT dot products.
+- **Natural-language Vibe search**: quantized `intfloat/multilingual-e5-small` (`vibe_encoder_int8.onnx`) + projection head (`vibe_head.onnx`) running in-process via ONNX Runtime (`ort`), with an in-memory LRU cache and pooled worker sessions.
+- **Cold-start track projection (ACARec)**: `acarec_audio.onnx` projects unseen tracks into the shared embedding space using structured audio features and/or known-artist context passed inline on `/v1/recommend/next`.
+- **Hygiene & graph rules**: MusicBrainz artist relationship graph (self-aliases, side projects, former bands), live/remix/karaoke variant filtering, peer-scale calibration, and Maximal Marginal Relevance (MMR) diversity.
+
+---
+
+## Bundles
+
+Prebuilt bundles are hosted on Hugging Face:
+
+| Bundle | Disk Size | Warm RSS | Tracks | Albums (LPs) | Artists | Quantization |
+|---|---:|---:|---:|---:|---:|---|
+| **`v8.2-full`** | `3.25 GB` | `~2.4 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `B1+RHT` HNSW + `int8` |
+| **`v8.2-lite`** | `1.01 GB` | `~1.4 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `B1+RHT` HNSW + `NF4+RHT` |
+
+### Measured HTTP Latency (Apple Silicon CPU, single binary)
+
+| Endpoint | `v8.2-full` | `v8.2-lite` |
+|---|---:|---:|
+| `GET /v1/similar/artists` | `5.3 ms` | `5.5 ms` |
+| `POST /v1/recommend/tracks` (artist/track seeds) | `1.7 ms` | `1.6 ms` |
+| `POST /v1/recommend/tracks` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` |
+| `POST /v1/recommend/tracks` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` |
+
+---
+
+## Quickstart
+
+### 1. Download a bundle
 
 ```bash
-cargo run --release -p tacet-rec-server -- \
-  --bundle /path/to/v8_2_full \
+# Downloads v8.2-lite (~1.0 GB) into ./bundles/v8.2-lite
+./scripts/download-bundle.sh lite
+
+# Or download v8.2-full (~3.25 GB) into ./bundles/v8.2-full
+./scripts/download-bundle.sh full
+```
+
+*(Uses `hf` / `huggingface-cli` if installed, otherwise falls back to resumable `curl` with zero Python dependencies. Override the Hugging Face repo with `TACET_HF_REPO=org/repo`.)*
+
+### 2. Build & run the server
+
+```bash
+cargo build --release -p tacet-rec-server
+
+./target/release/tacet-rec-server \
+  --bundle ./bundles/v8.2-lite \
   --bind 0.0.0.0:8080
 ```
 
-Environment variables: `TACET_REC_BUNDLE`, `TACET_REC_BIND`, `TACET_REC_API_KEY` (optional; checked via `X-API-Key` or `Authorization: Bearer <key>` on all `/v1/*` routes).
-
-## HTTP API (`/v1`)
-
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/health`, `/ready` | Bundle stats & readiness probes |
-| `GET` | `/v1/genres` | Supported genre seeds with track counts |
-| `POST` | `/v1/resolve` | Batch resolve MBIDs, ISRCs, Spotify IDs, or artist names |
-| `GET` | `/v1/similar/tracks` | Similar tracks by MBID / ISRC / alias |
-| `GET` | `/v1/similar/albums` | Similar Studio LPs by MBID / alias |
-| `GET` | `/v1/similar/artists` | Similar artists by MBID / alias / name / track ID |
-| `POST` | `/v1/recommend/tracks` | Multi-seed tracks (positive/negative, `moods`, `coldTracks`, `excludeTrackIds`, `audioFilters`) |
-| `POST` | `/v1/recommend/albums` | Multi-seed Studio LP discovery |
-| `POST` | `/v1/recommend/artists` | Multi-seed artist discovery |
-| `POST` | `/v1/recommend/next` | Session next tracks (`recentTracks`, `skippedTracks`, `excludeTrackIds`) |
-
-## Testing
+Or with Docker:
 
 ```bash
-cargo test --release
+docker build -t tacet-rec-server .
+docker run --rm -p 8080:8080 \
+  -v "$(pwd)/bundles/v8.2-lite:/bundle:ro" \
+  tacet-rec-server
 ```
+
+---
+
+## HTTP API
+
+All entity IDs are canonical **MusicBrainz IDs (MBIDs)**, with automatic resolution for artist names, ISRCs, and known aliases. Every response includes a `Server-Timing: total;dur=...` header.
+
+| Method & Path | Description |
+|---|---|
+| `GET /health` | Liveness check (`200 OK`) |
+| `GET /ready` | Readiness check + bundle metadata & entity counts |
+| `GET /v1/genres` | List all supported genre tags |
+| `GET /v1/resolve?type={track\|album\|artist}&q=...` | Resolve a name, MBID, or ISRC to canonical MBID + metadata |
+| `GET /v1/similar/tracks?id=...&limit=20` | Tracks similar to a seed track (MBID or ISRC) |
+| `GET /v1/similar/albums?id=...&limit=20` | Albums similar to a seed album MBID |
+| `GET /v1/similar/artists?id=...&limit=20` | Artists similar to a seed artist (MBID or name) |
+| `POST /v1/recommend/tracks` | Multi-seed track recommendations (tracks, albums, artists, genres, moods, negative weights, diversity, novelty) |
+| `POST /v1/recommend/albums` | Multi-seed album recommendations |
+| `POST /v1/recommend/artists` | Multi-seed artist recommendations |
+| `POST /v1/recommend/next` | Next-track continuation from a queue of track IDs + optional inline `coldTracks` (ACARec) |
+
+### Examples
+
+```bash
+# Artist similarity
+curl "http://localhost:8080/v1/similar/artists?id=Fishmans&limit=5"
+
+# Natural-language vibe playlist
+curl -X POST http://localhost:8080/v1/recommend/tracks \
+  -H 'content-type: application/json' \
+  -d '{
+    "moods": [{"value": "rainy day tokyo jazz cafe", "weight": 1.0}],
+    "limit": 10
+  }'
+
+# Artist + vibe steering with negative seed
+curl -X POST http://localhost:8080/v1/recommend/tracks \
+  -H 'content-type: application/json' \
+  -d '{
+    "artists": [{"value": "Khruangbin", "weight": 1.0}],
+    "moods": [{"value": "warm cooking dinner groove", "weight": 1.0}],
+    "genres": [{"value": "metal", "weight": -0.8}],
+    "diversity": 0.35,
+    "limit": 10
+  }'
+```
+
+---
+
+## Using as a Rust Library
+
+The workspace is split into two crates:
+
+- `crates/tacet-rec` — embeddable library (`RecommenderEngine::load(path)`)
+- `crates/tacet-rec-server` — stateless Axum HTTP server wrapping `tacet-rec`
+
+### Running tests
+
+```bash
+# Unit tests (no bundle required)
+cargo test --release
+
+# Full golden parity suite against v8.2-lite
+TACET_V8_2_LITE_DIR=./bundles/v8.2-lite cargo test --release
+```
+
+---
+
+## License
+
+Code is licensed under the [MIT License](LICENSE). See the bundle Model Card (`MODEL_CARD.md`) for dataset & model weight attributions.
