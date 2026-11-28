@@ -4,6 +4,7 @@ pub mod embeddings;
 pub mod engine;
 pub mod error;
 pub mod hygiene;
+pub mod ids;
 pub mod math;
 pub mod npy;
 pub mod sqlite;

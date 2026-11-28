@@ -155,6 +155,16 @@ impl EmbeddingTable {
             Self::Float32(t) => t.dot_subset(idxs, q_vec),
         }
     }
+
+    /// Multi-query exact dot product: returns `out[q_idx][row_pos] = row[idxs[row_pos]] . queries[q_idx]`.
+    /// Single memory pass over `idxs`; for NF4, rotates only the queries (zero FWHT on rows).
+    pub fn dot_subset_multi(&self, idxs: &[usize], queries: &[&[f32]]) -> Vec<Vec<f32>> {
+        match self {
+            Self::Nf4(t) => t.dot_subset_multi(idxs, queries),
+            Self::Int8(t) => t.dot_subset_multi(idxs, queries),
+            Self::Float32(t) => t.dot_subset_multi(idxs, queries),
+        }
+    }
 }
 
 impl Nf4Table {
@@ -195,6 +205,42 @@ impl Nf4Table {
         }
         out
     }
+
+    fn dot_subset_multi(&self, idxs: &[usize], queries: &[&[f32]]) -> Vec<Vec<f32>> {
+        let m = queries.len();
+        if m == 0 || idxs.is_empty() {
+            return vec![Vec::new(); m];
+        }
+        let bytes = self.npy.as_u8_slice().expect("validated u8");
+        let cols = self.dim / 2;
+        let q_rots: Vec<Vec<f32>> = queries
+            .iter()
+            .map(|q| rht_forward(q, &self.signs))
+            .collect();
+        let mut out = vec![vec![0.0f32; idxs.len()]; m];
+        let mut dots = vec![0.0f32; m];
+
+        for (pos, &idx) in idxs.iter().enumerate() {
+            let row = &bytes[idx * cols..(idx + 1) * cols];
+            dots.fill(0.0);
+            let mut norm_sq = 0.0f32;
+            for (j, &b) in row.iter().enumerate() {
+                let v_hi = self.lut[((b >> 4) & 0x0F) as usize];
+                let v_lo = self.lut[(b & 0x0F) as usize];
+                norm_sq += v_hi * v_hi + v_lo * v_lo;
+                let j2 = 2 * j;
+                for q_i in 0..m {
+                    let qr = &q_rots[q_i];
+                    dots[q_i] += v_hi * qr[j2] + v_lo * qr[j2 + 1];
+                }
+            }
+            let inv_norm = 1.0 / norm_sq.max(1e-16).sqrt();
+            for q_i in 0..m {
+                out[q_i][pos] = dots[q_i] * inv_norm;
+            }
+        }
+        out
+    }
 }
 
 impl Int8Table {
@@ -231,6 +277,31 @@ impl Int8Table {
         }
         out
     }
+
+    fn dot_subset_multi(&self, idxs: &[usize], queries: &[&[f32]]) -> Vec<Vec<f32>> {
+        let m = queries.len();
+        if m == 0 || idxs.is_empty() {
+            return vec![Vec::new(); m];
+        }
+        let data = self.npy.as_i8_slice().expect("validated i8");
+        let mut out = vec![vec![0.0f32; idxs.len()]; m];
+        let mut dots = vec![0.0f32; m];
+        for (pos, &idx) in idxs.iter().enumerate() {
+            let row = &data[idx * self.dim..(idx + 1) * self.dim];
+            let mult = self.scales[idx] / 127.0f32;
+            dots.fill(0.0);
+            for (j, &raw_v) in row.iter().enumerate() {
+                let vf = raw_v as f32;
+                for q_i in 0..m {
+                    dots[q_i] += vf * queries[q_i][j];
+                }
+            }
+            for q_i in 0..m {
+                out[q_i][pos] = dots[q_i] * mult;
+            }
+        }
+        out
+    }
 }
 
 impl Float32Table {
@@ -241,6 +312,13 @@ impl Float32Table {
     fn dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
         idxs.iter()
             .map(|&idx| dot_f32(&self.data[idx * self.dim..(idx + 1) * self.dim], q_vec))
+            .collect()
+    }
+
+    fn dot_subset_multi(&self, idxs: &[usize], queries: &[&[f32]]) -> Vec<Vec<f32>> {
+        queries
+            .iter()
+            .map(|q| self.dot_subset(idxs, q))
             .collect()
     }
 }
