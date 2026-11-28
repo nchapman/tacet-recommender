@@ -91,11 +91,11 @@ export function coverGradient(seed: string): string {
   const h3 = (h1 + 175 + (Math.abs(h >> 16) % 40)) % 360;
   const h4 = (h1 + 260) % 360;
   return [
-    `radial-gradient(ellipse 110% 110% at 10% 10%, hsla(${h1}, 58%, 40%, 0.85) 0%, transparent 80%)`,
-    `radial-gradient(ellipse 115% 115% at 92% 15%, hsla(${h2}, 52%, 34%, 0.8) 0%, transparent 82%)`,
-    `radial-gradient(ellipse 120% 120% at 18% 92%, hsla(${h3}, 48%, 28%, 0.85) 0%, transparent 85%)`,
-    `radial-gradient(ellipse 110% 110% at 88% 88%, hsla(${h4}, 45%, 24%, 0.78) 0%, transparent 82%)`,
-    `linear-gradient(145deg, #16161d 0%, #0d0d12 100%)`,
+    `radial-gradient(ellipse 80% 75% at 15% 18%, hsla(${h1}, 62%, 42%, 0.9) 0%, transparent 72%)`,
+    `radial-gradient(ellipse 75% 75% at 88% 22%, hsla(${h2}, 55%, 32%, 0.85) 0%, transparent 70%)`,
+    `radial-gradient(ellipse 85% 70% at 78% 88%, hsla(${h3}, 56%, 28%, 0.88) 0%, transparent 72%)`,
+    `radial-gradient(ellipse 70% 65% at 16% 85%, hsla(${h4}, 42%, 14%, 0.9) 0%, transparent 75%)`,
+    `linear-gradient(155deg, #14141b 0%, #0a0a0e 100%)`,
   ].join(", ");
 }
 

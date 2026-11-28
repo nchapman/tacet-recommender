@@ -176,7 +176,7 @@ export function ReleaseGroupsGrid({
           <div className="relative flex aspect-[16/10] items-end justify-between overflow-hidden bg-[#101015] p-3.5">
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute -inset-10 scale-125 blur-3xl saturate-125"
+              className="pointer-events-none absolute -inset-5 scale-110 blur-2xl saturate-125"
               style={{ backgroundImage: coverGradient(rg.release_group_mbid) }}
             />
             <div
