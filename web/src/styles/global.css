@@ -58,6 +58,8 @@ body,
   background-color: rgba(255, 255, 255, 0.25);
 }
 
-input[type="range"] {
-  accent-color: #ffffff;
+@layer base {
+  button:not(:disabled) {
+    cursor: pointer;
+  }
 }

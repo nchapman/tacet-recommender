@@ -8,6 +8,7 @@ import type {
   SeedKind,
 } from "../lib/api";
 import { coverGradient, formatCount } from "../lib/presets";
+import { copyToClipboard } from "../lib/utils";
 
 function CopyPill({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false);
@@ -16,12 +17,14 @@ function CopyPill({ label, value }: { label: string; value: string }) {
       type="button"
       onClick={(e) => {
         e.stopPropagation();
-        void navigator.clipboard.writeText(value);
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1200);
+        void copyToClipboard(value).then((ok) => {
+          if (!ok) return;
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1200);
+        });
       }}
       title={`Copy ${label}: ${value}`}
-      className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-white/60 transition hover:border-white/20 hover:bg-white/[0.09] hover:text-white/90"
+      className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-white/60 transition hover:border-white/20 hover:bg-white/[0.09] hover:text-white/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
     >
       <span className="text-white/40">{label}</span>
       <span className="max-w-[96px] truncate">{value}</span>
@@ -35,15 +38,33 @@ function CopyPill({ label, value }: { label: string; value: string }) {
 }
 
 interface ActionHandlers {
-  onAddSeed: (kind: SeedKind, value: string, weight: number) => void;
-  onFindSimilar: (kind: "recording" | "release_group" | "artist", value: string) => void;
+  onAddSeed: (kind: SeedKind, value: string, weight: number, label?: string) => void;
+  onFindSimilar: (
+    kind: "recording" | "release_group" | "artist",
+    value: string,
+    label?: string,
+  ) => void;
 }
 
 export function RecordingsList({
   items,
+  loading,
   onAddSeed,
   onFindSimilar,
-}: { items: RecordingItem[] } & ActionHandlers) {
+}: { items: RecordingItem[]; loading?: boolean } & ActionHandlers) {
+  if (loading && items.length === 0) {
+    return (
+      <div className="space-y-2">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <div
+            key={i}
+            className="h-[74px] animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.025]"
+          />
+        ))}
+      </div>
+    );
+  }
+
   if (items.length === 0) {
     return (
       <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-10 text-center text-sm text-white/50">
@@ -52,11 +73,18 @@ export function RecordingsList({
     );
   }
 
+  const maxScore = Math.max(...items.map((r) => r.score), 0.001);
+
   return (
-    <div className="divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-md">
+    <div
+      className={`divide-y divide-white/[0.06] overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-md transition-opacity ${
+        loading ? "opacity-55" : "opacity-100"
+      }`}
+    >
       {items.map((rec, i) => {
         const artistLabel = rec.artists.map((a) => a.name).join(", ") || "Unknown Artist";
-        const pct = Math.max(0, Math.min(100, Math.round(rec.score * 100)));
+        const chipLabel = `${rec.title} · ${artistLabel}`;
+        const pct = Math.max(16, Math.min(100, Math.round((rec.score / maxScore) * 100)));
         return (
           <div
             key={rec.recording_mbid}
@@ -67,14 +95,12 @@ export function RecordingsList({
                 {i + 1}
               </span>
               <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <span className="truncate text-[14.5px] font-medium text-white/95">
-                    {rec.title}
-                  </span>
-                  <span className="truncate text-xs text-white/55">
-                    {artistLabel}
-                    {rec.release_group_title ? ` · ${rec.release_group_title}` : ""}
-                  </span>
+                <div className="truncate text-[14.5px] font-medium text-white/95">{rec.title}</div>
+                <div className="mt-0.5 truncate text-xs text-white/55">
+                  {artistLabel}
+                  {rec.release_group_title ? (
+                    <span className="text-white/40"> · {rec.release_group_title}</span>
+                  ) : null}
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                   <CopyPill label="MBID" value={rec.recording_mbid} />
@@ -83,8 +109,8 @@ export function RecordingsList({
                     <button
                       key={g}
                       type="button"
-                      onClick={() => onAddSeed("genre", g, 1.0)}
-                      className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-white/65 transition hover:bg-white/[0.14] hover:text-white"
+                      onClick={() => onAddSeed("genre", g, 1.0, g)}
+                      className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-white/65 transition hover:bg-white/[0.14] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
                       title={`Add genre "${g}" as seed`}
                     >
                       {g}
@@ -108,37 +134,34 @@ export function RecordingsList({
             <div className="flex shrink-0 items-center justify-between gap-2 pl-8 sm:justify-end sm:pl-0">
               <div className="flex items-center gap-1.5" title={`Score: ${rec.score.toFixed(4)}`}>
                 <div className="h-1 w-12 overflow-hidden rounded-full bg-white/[0.08]">
-                  <div
-                    className="h-full rounded-full bg-white/75"
-                    style={{ width: `${Math.max(12, pct)}%` }}
-                  />
+                  <div className="h-full rounded-full bg-white/75" style={{ width: `${pct}%` }} />
                 </div>
-                <span className="w-10 text-right font-mono text-[11px] text-white/50 tabular-nums">
+                <span className="w-10 text-right font-mono text-[11px] text-white/65 tabular-nums">
                   {rec.score.toFixed(3)}
                 </span>
               </div>
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => onAddSeed("recording", rec.recording_mbid, 1.0)}
+                  onClick={() => onAddSeed("recording", rec.recording_mbid, 1.0, chipLabel)}
                   title="Add as positive seed"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-xs text-white/75 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-xs text-white/75 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => onAddSeed("recording", rec.recording_mbid, -1.0)}
+                  onClick={() => onAddSeed("recording", rec.recording_mbid, -1.0, chipLabel)}
                   title="Steer away (negative seed)"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-xs text-white/75 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-xs text-white/75 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
                 >
                   <Minus className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => onFindSimilar("recording", rec.recording_mbid)}
+                  onClick={() => onFindSimilar("recording", rec.recording_mbid, chipLabel)}
                   title="Find similar recordings"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-xs text-white/80 transition hover:bg-white/[0.12] hover:text-white"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-xs text-white/80 transition hover:bg-white/[0.12] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
                 >
                   <Sparkles className="h-3 w-3" />
                   <span className="hidden sm:inline">Similar</span>
@@ -154,9 +177,23 @@ export function RecordingsList({
 
 export function ReleaseGroupsGrid({
   items,
+  loading,
   onAddSeed,
   onFindSimilar,
-}: { items: ReleaseGroupItem[] } & ActionHandlers) {
+}: { items: ReleaseGroupItem[]; loading?: boolean } & ActionHandlers) {
+  if (loading && items.length === 0) {
+    return (
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {Array.from({ length: 8 }).map((_, i) => (
+          <div
+            key={i}
+            className="h-[260px] animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.025]"
+          />
+        ))}
+      </div>
+    );
+  }
+
   if (items.length === 0) {
     return (
       <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-10 text-center text-sm text-white/50">
@@ -166,79 +203,114 @@ export function ReleaseGroupsGrid({
   }
 
   return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-      {items.map((rg) => (
-        <div
-          key={rg.release_group_mbid}
-          className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-md transition hover:border-white/[0.16] hover:bg-white/[0.05]"
-        >
-          {/* Procedural Tacet-style UltraBlur cover header */}
-          <div className="relative flex aspect-[16/10] items-end justify-between overflow-hidden bg-[#101015] p-3.5">
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -inset-5 scale-110 blur-2xl saturate-125"
-              style={{ backgroundImage: coverGradient(rg.release_group_mbid) }}
-            />
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-black/10"
-            />
-            <Disc3 className="relative z-10 h-7 w-7 text-white/25 transition duration-300 group-hover:rotate-45 group-hover:text-white/45" />
-            <div className="relative z-10 flex items-center gap-1.5">
-              {rg.release_year && (
-                <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10.5px] text-white/80 backdrop-blur-sm tabular-nums">
-                  {rg.release_year}
+    <div
+      className={`grid grid-cols-1 gap-4 transition-opacity sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 ${
+        loading ? "opacity-55" : "opacity-100"
+      }`}
+    >
+      {items.map((rg) => {
+        const chipLabel = rg.artist ? `${rg.title} · ${rg.artist}` : rg.title;
+        return (
+          <div
+            key={rg.release_group_mbid}
+            className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-md transition hover:border-white/[0.16] hover:bg-white/[0.05]"
+          >
+            {/* Procedural Tacet-style UltraBlur cover header */}
+            <div className="relative flex aspect-[16/10] items-end justify-between overflow-hidden bg-[#101015] p-3.5">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-5 scale-110 blur-2xl saturate-125"
+                style={{ backgroundImage: coverGradient(rg.release_group_mbid) }}
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-black/10"
+              />
+              <Disc3 className="relative z-10 h-7 w-7 text-white/25 transition duration-300 group-hover:rotate-45 group-hover:text-white/45" />
+              <div className="relative z-10 flex items-center gap-1.5">
+                {(rg.release_year || rg.primary_type) && (
+                  <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10.5px] text-white/80 backdrop-blur-sm tabular-nums">
+                    {[rg.release_year, rg.primary_type].filter(Boolean).join(" · ")}
+                  </span>
+                )}
+                <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10.5px] text-white/85 backdrop-blur-sm tabular-nums">
+                  {rg.score.toFixed(3)}
                 </span>
-              )}
-              <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10.5px] text-amber-200/90 backdrop-blur-sm tabular-nums">
-                {rg.score.toFixed(3)}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex flex-1 flex-col justify-between gap-3 p-3.5">
-            <div>
-              <div className="line-clamp-1 text-[14.5px] font-medium text-white/95">{rg.title}</div>
-              <div className="mt-0.5 line-clamp-1 text-xs text-white/60">
-                {rg.artist}
-                {rg.label ? ` · ${rg.label}` : ""}
-              </div>
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                <CopyPill label="MBID" value={rg.release_group_mbid} />
-                {rg.upc && <CopyPill label="UPC" value={rg.upc} />}
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
-              <button
-                type="button"
-                onClick={() => onAddSeed("release_group", rg.release_group_mbid, 1.0)}
-                className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Seed
-              </button>
-              <button
-                type="button"
-                onClick={() => onFindSimilar("release_group", rg.release_group_mbid)}
-                className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:bg-white/[0.12] hover:text-white"
-              >
-                <Sparkles className="h-3 w-3" />
-                Similar
-              </button>
+            <div className="flex flex-1 flex-col justify-between gap-3 p-3.5">
+              <div>
+                <div className="line-clamp-1 text-[14.5px] font-medium text-white/95" title={rg.title}>
+                  {rg.title}
+                </div>
+                <div className="mt-0.5 line-clamp-1 text-xs text-white/60">
+                  {rg.artist}
+                  {rg.label ? ` · ${rg.label}` : ""}
+                  {rg.total_tracks ? (
+                    <span className="text-white/40"> · {rg.total_tracks} tracks</span>
+                  ) : null}
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  <CopyPill label="MBID" value={rg.release_group_mbid} />
+                  {rg.upc && <CopyPill label="UPC" value={rg.upc} />}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
+                <button
+                  type="button"
+                  onClick={() => onAddSeed("release_group", rg.release_group_mbid, 1.0, chipLabel)}
+                  title="Add as positive seed"
+                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Seed
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAddSeed("release_group", rg.release_group_mbid, -1.0, chipLabel)}
+                  title="Steer away (negative seed)"
+                  className="inline-flex h-7 items-center justify-center rounded-md border border-white/[0.09] bg-white/[0.04] px-2 text-xs text-white/75 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onFindSimilar("release_group", rg.release_group_mbid, chipLabel)}
+                  className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:bg-white/[0.12] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  Similar
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
 
 export function ArtistsGrid({
   items,
+  loading,
   onAddSeed,
   onFindSimilar,
-}: { items: ArtistItem[] } & ActionHandlers) {
+}: { items: ArtistItem[]; loading?: boolean } & ActionHandlers) {
+  if (loading && items.length === 0) {
+    return (
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div
+            key={i}
+            className="h-[140px] animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.025]"
+          />
+        ))}
+      </div>
+    );
+  }
+
   if (items.length === 0) {
     return (
       <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-10 text-center text-sm text-white/50">
@@ -248,7 +320,11 @@ export function ArtistsGrid({
   }
 
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+    <div
+      className={`grid grid-cols-1 gap-3 transition-opacity sm:grid-cols-2 lg:grid-cols-3 ${
+        loading ? "opacity-55" : "opacity-100"
+      }`}
+    >
       {items.map((art) => (
         <div
           key={art.artist_mbid}
@@ -272,7 +348,7 @@ export function ArtistsGrid({
                   )}
                 </div>
               </div>
-              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-white/65 tabular-nums">
+              <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-white/75 tabular-nums">
                 {art.score.toFixed(3)}
               </span>
             </div>
@@ -283,8 +359,8 @@ export function ArtistsGrid({
                 <button
                   key={g}
                   type="button"
-                  onClick={() => onAddSeed("genre", g, 1.0)}
-                  className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-white/65 transition hover:bg-white/[0.14] hover:text-white"
+                  onClick={() => onAddSeed("genre", g, 1.0, g)}
+                  className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-white/65 transition hover:bg-white/[0.14] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
                 >
                   {g}
                 </button>
@@ -295,24 +371,24 @@ export function ArtistsGrid({
           <div className="flex items-center gap-1.5 border-t border-white/[0.06] pt-2.5">
             <button
               type="button"
-              onClick={() => onAddSeed("artist", art.name, 1.0)}
-              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200"
+              onClick={() => onAddSeed("artist", art.name, 1.0, art.name)}
+              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
             >
               <Plus className="h-3.5 w-3.5" />
               Seed
             </button>
             <button
               type="button"
-              onClick={() => onAddSeed("artist", art.name, -1.0)}
-              className="inline-flex h-7 items-center justify-center rounded-md border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs text-white/75 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200"
+              onClick={() => onAddSeed("artist", art.name, -1.0, art.name)}
+              className="inline-flex h-7 items-center justify-center rounded-md border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs text-white/75 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
               title="Steer away"
             >
               <Minus className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
-              onClick={() => onFindSimilar("artist", art.artist_mbid)}
-              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:bg-white/[0.12] hover:text-white"
+              onClick={() => onFindSimilar("artist", art.artist_mbid, art.name)}
+              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-white/[0.09] bg-white/[0.04] text-xs text-white/80 transition hover:bg-white/[0.12] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25"
             >
               <Sparkles className="h-3 w-3" />
               Similar

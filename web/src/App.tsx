@@ -83,12 +83,13 @@ const SEED_KIND_META: Record<
 };
 
 let nextSeedId = 1;
-function makeSeed(kind: SeedKind, value: string, weight = 1.0): UiSeed {
-  return { id: `s-${nextSeedId++}`, kind, value, weight };
+function makeSeed(kind: SeedKind, value: string, weight = 1.0, label?: string): UiSeed {
+  return { id: `s-${nextSeedId++}`, kind, value, label, weight };
 }
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [healthLoaded, setHealthLoaded] = useState(false);
   const [genres, setGenres] = useState<GenreCount[]>([]);
   const [apiKey, setApiKey] = useState("");
   const [showKeyInput, setShowKeyInput] = useState(false);
@@ -131,15 +132,17 @@ export function App() {
   const [unresolvedSeeds, setUnresolvedSeeds] = useState<UnresolvedSeed[]>([]);
 
   const didBootRef = useRef(false);
+  const reqSeqRef = useRef(0);
 
-  // Load /health and /v1/genres on mount
+  // Load /health on mount (defer auto-boot until health resolves so auth-enabled servers don't flash 401)
   useEffect(() => {
     void apiRequest<HealthResponse>("GET", "/health")
       .then(({ data }) => {
         setHealth(data);
         if (data.auth_enabled) setShowKeyInput(true);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setHealthLoaded(true));
   }, []);
 
   useEffect(() => {
@@ -162,6 +165,7 @@ export function App() {
       },
     ) => {
       if (seedList.length === 0) return;
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
 
@@ -201,8 +205,10 @@ export function App() {
       if (targetMode === "recordings") {
         if (nov !== 0) body.novelty = nov;
       } else if (targetMode === "release_groups") {
-        if (yMinStr.trim()) body.release_year_min = Number.parseInt(yMinStr, 10);
-        if (yMaxStr.trim()) body.release_year_max = Number.parseInt(yMaxStr, 10);
+        const yMin = Number.parseInt(yMinStr, 10);
+        const yMax = Number.parseInt(yMaxStr, 10);
+        if (yMinStr.trim() && Number.isFinite(yMin)) body.release_year_min = yMin;
+        if (yMaxStr.trim() && Number.isFinite(yMax)) body.release_year_max = yMax;
         if (exSeedArt) body.exclude_seed_artists = true;
       }
 
@@ -219,6 +225,7 @@ export function App() {
             body,
             apiKey,
           });
+          if (seq !== reqSeqRef.current) return;
           setRecordings(data.recordings);
           setResolvedSeeds(data.resolved_seeds);
           setUnresolvedSeeds(data.unresolved_seeds);
@@ -228,6 +235,7 @@ export function App() {
             body,
             apiKey,
           });
+          if (seq !== reqSeqRef.current) return;
           setReleaseGroups(data.release_groups);
           setResolvedSeeds(data.resolved_seeds);
           setUnresolvedSeeds(data.unresolved_seeds);
@@ -237,28 +245,31 @@ export function App() {
             body,
             apiKey,
           });
+          if (seq !== reqSeqRef.current) return;
           setArtists(data.artists);
           setResolvedSeeds(data.resolved_seeds);
           setUnresolvedSeeds(data.unresolved_seeds);
           setTrace(tr);
         }
       } catch (e) {
+        if (seq !== reqSeqRef.current) return;
         const err = e as Error & { trace?: ApiTrace };
         setError(err.message);
         if (err.trace) setTrace(err.trace);
       } finally {
-        setLoading(false);
+        if (seq === reqSeqRef.current) setLoading(false);
       }
     },
     [apiKey, diversity, excludeSeedArtists, limit, novelty, releaseYearMax, releaseYearMin],
   );
 
-  // Auto-run initial preset once on load
+  // Auto-run initial preset once /health resolves (skip if auth is required and no key entered yet)
   useEffect(() => {
-    if (didBootRef.current) return;
+    if (didBootRef.current || !healthLoaded) return;
+    if (health?.auth_enabled && !apiKey) return;
     didBootRef.current = true;
     void runRecommend("recordings", seeds);
-  }, [runRecommend, seeds]);
+  }, [apiKey, health, healthLoaded, runRecommend, seeds]);
 
   const applyPreset = (preset: DemoPreset) => {
     const nextSeeds = preset.seeds.map((s) => makeSeed(s.kind, s.value, s.weight));
@@ -301,8 +312,13 @@ export function App() {
     }
   };
 
-  const handleAddSeedFromResult = (kind: SeedKind, value: string, weight: number) => {
-    const next = [...seeds, makeSeed(kind, value, weight)];
+  const handleAddSeedFromResult = (
+    kind: SeedKind,
+    value: string,
+    weight: number,
+    label?: string,
+  ) => {
+    const next = [...seeds, makeSeed(kind, value, weight, label)];
     setSeeds(next);
     setActivePresetId(null);
     const targetMode: Exclude<ViewMode, "resolve"> = mode === "resolve" ? "recordings" : mode;
@@ -314,7 +330,13 @@ export function App() {
     const next = seeds.filter((s) => s.id !== id);
     setSeeds(next);
     setActivePresetId(null);
-    if (next.length > 0 && mode !== "resolve") {
+    if (next.length === 0) {
+      setRecordings([]);
+      setReleaseGroups([]);
+      setArtists([]);
+      setResolvedSeeds([]);
+      setUnresolvedSeeds([]);
+    } else if (mode !== "resolve" && next.some((s) => s.weight > 0)) {
       void runRecommend(mode, next);
     }
   };
@@ -326,14 +348,34 @@ export function App() {
     setActivePresetId(null);
   };
 
+  const handleRecommendClick = () => {
+    if (mode === "resolve") return;
+    const val = draftValue.trim();
+    if (val) {
+      const next = [...seeds, makeSeed(draftKind, val, draftWeight)];
+      setSeeds(next);
+      setDraftValue("");
+      setActivePresetId(null);
+      if (next.some((s) => s.weight > 0)) {
+        void runRecommend(mode, next);
+      }
+      return;
+    }
+    if (seeds.some((s) => s.weight > 0)) {
+      void runRecommend(mode, seeds);
+    }
+  };
+
   const handleFindSimilar = async (
     kind: "recording" | "release_group" | "artist",
     value: string,
+    label?: string,
   ) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError(null);
     setActivePresetId(null);
-    const nextSeeds = [makeSeed(kind, value, 1.0)];
+    const nextSeeds = [makeSeed(kind, value, 1.0, label)];
     setSeeds(nextSeeds);
 
     const targetMode: Exclude<ViewMode, "resolve"> =
@@ -361,6 +403,7 @@ export function App() {
         const { data, trace: tr } = await apiRequest<RecordingRecResponse>("GET", path, {
           apiKey,
         });
+        if (seq !== reqSeqRef.current) return;
         setRecordings(data.recordings);
         setResolvedSeeds(data.resolved_seeds);
         setUnresolvedSeeds(data.unresolved_seeds);
@@ -369,6 +412,7 @@ export function App() {
         const { data, trace: tr } = await apiRequest<ReleaseGroupRecResponse>("GET", path, {
           apiKey,
         });
+        if (seq !== reqSeqRef.current) return;
         setReleaseGroups(data.release_groups);
         setResolvedSeeds(data.resolved_seeds);
         setUnresolvedSeeds(data.unresolved_seeds);
@@ -377,17 +421,19 @@ export function App() {
         const { data, trace: tr } = await apiRequest<ArtistRecResponse>("GET", path, {
           apiKey,
         });
+        if (seq !== reqSeqRef.current) return;
         setArtists(data.artists);
         setResolvedSeeds(data.resolved_seeds);
         setUnresolvedSeeds(data.unresolved_seeds);
         setTrace(tr);
       }
     } catch (e) {
+      if (seq !== reqSeqRef.current) return;
       const err = e as Error & { trace?: ApiTrace };
       setError(err.message);
       if (err.trace) setTrace(err.trace);
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   };
 
@@ -435,6 +481,25 @@ export function App() {
   };
 
   const hasPositiveSeed = useMemo(() => seeds.some((s) => s.weight > 0), [seeds]);
+  const activePreset = useMemo(
+    () => DEMO_PRESETS.find((p) => p.id === activePresetId) ?? null,
+    [activePresetId],
+  );
+  const unresolvedSet = useMemo(
+    () => new Set(unresolvedSeeds.map((u) => u.value.toLowerCase())),
+    [unresolvedSeeds],
+  );
+  const activeTuningCount = useMemo(() => {
+    let n = 0;
+    if (limit !== 20) n++;
+    if (Math.abs(diversity - 0.25) > 0.001) n++;
+    if (mode === "recordings" && Math.abs(novelty) > 0.001) n++;
+    if (mode === "release_groups") {
+      if (releaseYearMin.trim() || releaseYearMax.trim()) n++;
+      if (excludeSeedArtists) n++;
+    }
+    return n;
+  }, [diversity, excludeSeedArtists, limit, mode, novelty, releaseYearMax, releaseYearMin]);
 
   return (
     <div className="relative flex min-h-screen flex-col text-white">
@@ -517,13 +582,15 @@ export function App() {
       <div className="relative z-10 mx-auto flex w-full max-w-[1440px] flex-1">
         <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:py-8">
           {/* Curated Presets Strip */}
-          <section className="mb-6">
-            <div className="mb-2.5 flex items-center justify-between">
+          <section className="mb-5">
+            <div className="mb-2 flex items-center justify-between gap-4">
               <span className="text-[11px] font-medium tracking-wider text-white/45 uppercase">
                 Try a preset
               </span>
-              <span className="hidden text-xs text-white/40 sm:inline">
-                MusicBrainz-native · 512-d shared embedding space
+              <span className="hidden truncate text-xs text-white/45 sm:inline">
+                {activePreset
+                  ? activePreset.caption
+                  : "MusicBrainz-native · 512-d shared embedding space"}
               </span>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -533,8 +600,9 @@ export function App() {
                   <button
                     key={preset.id}
                     type="button"
+                    title={preset.caption}
                     onClick={() => applyPreset(preset)}
-                    className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+                    className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 ${
                       active
                         ? "border-white/30 bg-white text-[#09090b]"
                         : "border-white/[0.09] bg-white/[0.04] text-white/80 hover:border-white/20 hover:bg-white/[0.09] hover:text-white"
@@ -548,8 +616,12 @@ export function App() {
           </section>
 
           {/* Mode Tabs */}
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex rounded-xl border border-white/[0.08] bg-white/[0.035] p-1 backdrop-blur-md">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="Recommendation mode"
+              className="inline-flex rounded-xl border border-white/[0.08] bg-white/[0.035] p-1 backdrop-blur-md"
+            >
               {(
                 [
                   { id: "recordings", label: "Recordings", icon: Music2 },
@@ -561,8 +633,10 @@ export function App() {
                 <button
                   key={id}
                   type="button"
+                  role="tab"
+                  aria-selected={mode === id}
                   onClick={() => switchMode(id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition sm:text-[13px] ${
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 sm:text-[13px] ${
                     mode === id
                       ? "bg-white/[0.14] text-white shadow-sm"
                       : "text-white/55 hover:text-white/90"
@@ -578,7 +652,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setShowTuning((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 ${
                   showTuning
                     ? "border-white/25 bg-white/[0.12] text-white"
                     : "border-white/[0.08] bg-white/[0.035] text-white/65 hover:bg-white/[0.08] hover:text-white"
@@ -586,6 +660,11 @@ export function App() {
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" />
                 Tuning
+                {activeTuningCount > 0 && (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-emerald-400/20 px-1 font-mono text-[10px] text-emerald-300 tabular-nums">
+                    {activeTuningCount}
+                  </span>
+                )}
               </button>
             )}
           </div>
@@ -687,9 +766,9 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      disabled={loading || !hasPositiveSeed}
-                      onClick={() => void runRecommend(mode, seeds)}
-                      className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-white px-4 text-xs font-semibold text-[#09090b] transition hover:bg-white/90 disabled:opacity-40"
+                      disabled={loading || (!hasPositiveSeed && (!draftValue.trim() || draftWeight <= 0))}
+                      onClick={handleRecommendClick}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-white px-4 text-xs font-semibold text-[#09090b] transition hover:bg-white/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/30 disabled:opacity-40"
                     >
                       {loading ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -706,13 +785,24 @@ export function App() {
                   <div className="mt-3.5 flex flex-wrap items-center gap-2">
                     {seeds.map((s) => {
                       const isNeg = s.weight < 0;
+                      const isUnresolved = unresolvedSet.has(s.value.toLowerCase());
+                      const displayLabel = s.label ?? s.value;
                       return (
                         <div
                           key={s.id}
+                          title={
+                            isUnresolved
+                              ? `Unresolved seed: ${s.value}`
+                              : s.label
+                                ? `${s.label} (${s.value})`
+                                : s.value
+                          }
                           className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
-                            isNeg
-                              ? "border-rose-400/30 bg-rose-500/10 text-rose-100"
-                              : "border-white/[0.1] bg-white/[0.05] text-white/90"
+                            isUnresolved
+                              ? "border-amber-400/45 bg-amber-500/10 text-amber-100"
+                              : isNeg
+                                ? "border-rose-400/30 bg-rose-500/10 text-rose-100"
+                                : "border-white/[0.1] bg-white/[0.05] text-white/90"
                           }`}
                         >
                           <span
@@ -722,8 +812,12 @@ export function App() {
                           >
                             {s.kind}
                           </span>
-                          <span className="max-w-[200px] truncate font-medium">{s.value}</span>
+                          <span className="max-w-[200px] truncate font-medium">
+                            {displayLabel}
+                          </span>
                           <Slider
+                            aria-label={`Weight for ${displayLabel}`}
+                            tone={isNeg ? "negative" : "default"}
                             min={-2.5}
                             max={2.5}
                             step={0.1}
@@ -753,7 +847,7 @@ export function App() {
                             type="button"
                             onClick={() => handleRemoveSeed(s.id)}
                             className="rounded p-0.5 text-white/45 transition hover:bg-white/[0.1] hover:text-white"
-                            aria-label={`Remove ${s.value}`}
+                            aria-label={`Remove ${displayLabel}`}
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -766,11 +860,21 @@ export function App() {
                         onClick={() => {
                           setSeeds([]);
                           setActivePresetId(null);
+                          setRecordings([]);
+                          setReleaseGroups([]);
+                          setArtists([]);
+                          setResolvedSeeds([]);
+                          setUnresolvedSeeds([]);
                         }}
                         className="text-xs text-white/40 transition hover:text-white/75"
                       >
                         Clear all
                       </button>
+                    )}
+                    {!hasPositiveSeed && (
+                      <span className="text-xs text-amber-200/80">
+                        Add at least one positive seed (+ weight) to run recommendations.
+                      </span>
                     )}
                   </div>
                 )}
@@ -784,6 +888,7 @@ export function App() {
                         <span className="font-mono text-white/90 tabular-nums">{limit}</span>
                       </div>
                       <Slider
+                        aria-label="Result limit"
                         min={5}
                         max={40}
                         step={5}
@@ -803,6 +908,7 @@ export function App() {
                         </span>
                       </div>
                       <Slider
+                        aria-label="Diversity (MMR)"
                         min={0}
                         max={1}
                         step={0.05}
@@ -823,6 +929,7 @@ export function App() {
                           </span>
                         </div>
                         <Slider
+                          aria-label="Novelty (deep cuts)"
                           min={-0.5}
                           max={1.5}
                           step={0.1}
@@ -840,22 +947,45 @@ export function App() {
                         <div className="flex items-center gap-2 text-xs">
                           <input
                             type="number"
+                            aria-label="Minimum release year"
                             placeholder="Year min"
                             value={releaseYearMin}
                             onChange={(e) => setReleaseYearMin(e.target.value)}
+                            onBlur={() =>
+                              hasPositiveSeed &&
+                              void runRecommend(mode, seeds, { yearMin: releaseYearMin })
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && hasPositiveSeed) {
+                                e.preventDefault();
+                                void runRecommend(mode, seeds, { yearMin: releaseYearMin });
+                              }
+                            }}
                             className="h-8 w-full rounded-lg border border-white/[0.1] bg-black/35 px-2.5 font-mono text-xs text-white placeholder:text-white/35 focus:border-white/30 focus:outline-none"
                           />
                           <span className="text-white/35">–</span>
                           <input
                             type="number"
+                            aria-label="Maximum release year"
                             placeholder="Year max"
                             value={releaseYearMax}
                             onChange={(e) => setReleaseYearMax(e.target.value)}
+                            onBlur={() =>
+                              hasPositiveSeed &&
+                              void runRecommend(mode, seeds, { yearMax: releaseYearMax })
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && hasPositiveSeed) {
+                                e.preventDefault();
+                                void runRecommend(mode, seeds, { yearMax: releaseYearMax });
+                              }
+                            }}
                             className="h-8 w-full rounded-lg border border-white/[0.1] bg-black/35 px-2.5 font-mono text-xs text-white placeholder:text-white/35 focus:border-white/30 focus:outline-none"
                           />
                         </div>
                         <div className="flex items-center gap-2.5 text-xs text-white/75">
                           <Switch
+                            aria-label="Exclude seed artists"
                             checked={excludeSeedArtists}
                             onCheckedChange={(checked) => {
                               setExcludeSeedArtists(checked);
@@ -912,6 +1042,7 @@ export function App() {
               {mode === "recordings" && (
                 <RecordingsList
                   items={recordings}
+                  loading={loading}
                   onAddSeed={handleAddSeedFromResult}
                   onFindSimilar={handleFindSimilar}
                 />
@@ -919,6 +1050,7 @@ export function App() {
               {mode === "release_groups" && (
                 <ReleaseGroupsGrid
                   items={releaseGroups}
+                  loading={loading}
                   onAddSeed={handleAddSeedFromResult}
                   onFindSimilar={handleFindSimilar}
                 />
@@ -926,6 +1058,7 @@ export function App() {
               {mode === "artists" && (
                 <ArtistsGrid
                   items={artists}
+                  loading={loading}
                   onAddSeed={handleAddSeedFromResult}
                   onFindSimilar={handleFindSimilar}
                 />
@@ -936,13 +1069,20 @@ export function App() {
 
         {/* Docked API Inspector */}
         {showInspector && (
-          <div className="fixed inset-y-0 right-0 z-30 w-full max-w-md pt-14 lg:sticky lg:top-14 lg:z-10 lg:h-[calc(100vh-3.5rem)] lg:w-[420px] lg:pt-0">
-            <ApiInspector
-              trace={trace}
-              apiKey={apiKey}
-              onClose={() => setShowInspector(false)}
+          <>
+            <div
+              aria-hidden="true"
+              onClick={() => setShowInspector(false)}
+              className="fixed inset-0 z-20 bg-black/55 backdrop-blur-[2px] lg:hidden"
             />
-          </div>
+            <div className="fixed inset-y-0 right-0 z-30 w-full max-w-md pt-14 lg:sticky lg:top-14 lg:z-10 lg:h-[calc(100vh-3.5rem)] lg:w-[420px] lg:pt-0">
+              <ApiInspector
+                trace={trace}
+                apiKey={apiKey}
+                onClose={() => setShowInspector(false)}
+              />
+            </div>
+          </>
         )}
       </div>
     </div>

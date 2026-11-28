@@ -5,6 +5,7 @@ export interface UiSeed {
   id: string;
   kind: SeedKind;
   value: string;
+  label?: string;
   weight: number;
 }
 

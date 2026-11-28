@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Copy, Terminal, X } from "lucide-react";
 import { buildCurl, type ApiTrace } from "../lib/api";
+import { copyToClipboard } from "../lib/utils";
 
 interface ApiInspectorProps {
   trace: ApiTrace | null;
@@ -12,10 +13,20 @@ export function ApiInspector({ trace, apiKey, onClose }: ApiInspectorProps) {
   const [copied, setCopied] = useState<"curl" | "req" | "res" | null>(null);
   const [tab, setTab] = useState<"curl" | "request" | "response">("curl");
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   const copyText = (kind: "curl" | "req" | "res", text: string) => {
-    void navigator.clipboard.writeText(text);
-    setCopied(kind);
-    window.setTimeout(() => setCopied(null), 1600);
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopied(kind);
+      window.setTimeout(() => setCopied(null), 1600);
+    });
   };
 
   const curlText = trace ? buildCurl(trace, apiKey) : "";
@@ -47,9 +58,9 @@ export function ApiInspector({ trace, apiKey, onClose }: ApiInspectorProps) {
         <div className="flex min-h-0 flex-1 flex-col">
           {/* Endpoint summary */}
           <div className="space-y-2 border-b border-white/[0.08] px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2">
               <span
-                className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
+                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
                   trace.method === "POST"
                     ? "bg-emerald-500/15 text-emerald-300"
                     : "bg-sky-500/15 text-sky-300"
@@ -57,7 +68,9 @@ export function ApiInspector({ trace, apiKey, onClose }: ApiInspectorProps) {
               >
                 {trace.method}
               </span>
-              <code className="truncate font-mono text-xs text-white/85">{trace.path}</code>
+              <code className="min-w-0 flex-1 truncate font-mono text-xs text-white/85" title={trace.path}>
+                {trace.path}
+              </code>
             </div>
             <div className="flex items-center gap-3 font-mono text-[11px] text-white/50 tabular-nums">
               <span
@@ -78,13 +91,15 @@ export function ApiInspector({ trace, apiKey, onClose }: ApiInspectorProps) {
 
           {/* Sub-tabs */}
           <div className="flex items-center justify-between border-b border-white/[0.08] px-3 py-2">
-            <div className="flex gap-1">
+            <div className="flex gap-1" role="tablist" aria-label="API Inspector format">
               {(["curl", "request", "response"] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
+                  role="tab"
+                  aria-selected={tab === t}
                   onClick={() => setTab(t)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition ${
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/25 ${
                     tab === t
                       ? "bg-white/[0.12] text-white"
                       : "text-white/55 hover:bg-white/[0.06] hover:text-white/85"

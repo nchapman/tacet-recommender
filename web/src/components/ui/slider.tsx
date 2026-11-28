@@ -5,8 +5,12 @@ import { cn } from "../../lib/utils";
 export function Slider({
   className,
   alwaysShowThumb = true,
+  tone = "default",
   ...props
-}: ComponentPropsWithoutRef<typeof SliderPrimitive.Root> & { alwaysShowThumb?: boolean }) {
+}: ComponentPropsWithoutRef<typeof SliderPrimitive.Root> & {
+  alwaysShowThumb?: boolean;
+  tone?: "default" | "negative";
+}) {
   return (
     <SliderPrimitive.Root
       className={cn(
@@ -16,7 +20,14 @@ export function Slider({
       {...props}
     >
       <SliderPrimitive.Track className="relative h-1 w-full grow overflow-hidden rounded-full bg-white/[0.14]">
-        <SliderPrimitive.Range className="absolute h-full rounded-full bg-white/85 transition-colors group-hover:bg-emerald-400" />
+        <SliderPrimitive.Range
+          className={cn(
+            "absolute h-full rounded-full transition-colors",
+            tone === "negative"
+              ? "bg-rose-400/80 group-hover:bg-rose-400"
+              : "bg-white/85 group-hover:bg-emerald-400",
+          )}
+        />
       </SliderPrimitive.Track>
       <SliderPrimitive.Thumb
         className={cn(
