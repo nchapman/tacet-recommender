@@ -37,9 +37,9 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2
 | Endpoint | `v8.2-full` | `v8.2-lite` | `v8.2-mini` |
 |---|---:|---:|---:|
 | `GET /v1/similar/artists` | `5.3 ms` | `5.5 ms` | `5.2 ms` |
-| `POST /v1/recommend/tracks` (artist/track seeds) | `1.7 ms` | `1.6 ms` | `1.4 ms` |
-| `POST /v1/recommend/tracks` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` | `16.8 ms` |
-| `POST /v1/recommend/tracks` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` | `16.4 ms` |
+| `POST /v1/recommend/recordings` (artist/recording seeds) | `1.7 ms` | `1.6 ms` | `1.4 ms` |
+| `POST /v1/recommend/recordings` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` | `16.8 ms` |
+| `POST /v1/recommend/recordings` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` | `16.4 ms` |
 
 ---
 
@@ -93,21 +93,21 @@ docker run --rm -p 8080:8080 \
 
 ## HTTP API
 
-All entity IDs are canonical **MusicBrainz IDs (MBIDs)**, with automatic resolution for artist names, ISRCs, and known aliases. Every response includes a `Server-Timing: total;dur=...` header.
+All routes and JSON fields use canonical **MusicBrainz terminology** (`recording`, `release_group`, `artist`, `work`) in **`snake_case`**. Every entity returns its canonical MusicBrainz ID (`recording_mbid`, `release_group_mbid`, `artist_mbid`, `work_mbid`) plus universal catalog identifiers (`isrc` on recordings, `upc` on release groups). Inputs automatically resolve MBIDs, ISRCs, UPCs, artist names, and known aliases. Every response includes a `Server-Timing: total;dur=...` header.
 
 | Method & Path | Description |
 |---|---|
-| `GET /health` | Liveness check (`200 OK`) |
-| `GET /ready` | Readiness check + bundle metadata & entity counts |
+| `GET /health` | Liveness check + bundle metadata & entity counts |
+| `GET /ready` | Readiness check (`200 OK`) |
 | `GET /v1/genres` | List all supported genre tags |
-| `POST /v1/resolve` | Batch-resolve up to 200 names, MBIDs, or ISRCs (`{"queries":[{"type":"artist","value":"..."}]}`) |
-| `GET /v1/similar/tracks?id=...&limit=20` | Tracks similar to a seed track (MBID or ISRC) |
-| `GET /v1/similar/albums?id=...&limit=20` | Albums similar to a seed album MBID |
+| `POST /v1/resolve` | Batch-resolve up to 200 names, MBIDs, ISRCs, or UPCs (`{"queries":[{"type":"recording"\|"release_group"\|"artist"\|"genre","value":"..."}]}`) |
+| `GET /v1/similar/recordings?id=...&limit=20` | Recordings similar to a seed recording (MBID or ISRC) |
+| `GET /v1/similar/release-groups?id=...&limit=20` | Release groups similar to a seed release group (MBID or UPC) |
 | `GET /v1/similar/artists?id=...&limit=20` | Artists similar to a seed artist (MBID or name) |
-| `POST /v1/recommend/tracks` | Multi-seed track recommendations (tracks, albums, artists, genres, moods, inline `coldTracks`, negative weights, diversity, novelty) |
-| `POST /v1/recommend/albums` | Multi-seed album recommendations |
+| `POST /v1/recommend/recordings` | Multi-seed recording recommendations (`recordings`, `release_groups`, `artists`, `genres`, `moods`, inline `cold_recordings`, negative weights, `diversity`, `novelty`) |
+| `POST /v1/recommend/release-groups` | Multi-seed release-group recommendations |
 | `POST /v1/recommend/artists` | Multi-seed artist recommendations |
-| `POST /v1/recommend/next` | Next-track continuation from `recentTracks` + `skippedTracks` |
+| `POST /v1/recommend/next` | Next-recording continuation from `recent_recordings` + `skipped_recordings` |
 
 ### Examples
 
@@ -116,7 +116,7 @@ All entity IDs are canonical **MusicBrainz IDs (MBIDs)**, with automatic resolut
 curl "http://localhost:8080/v1/similar/artists?id=Fishmans&limit=5"
 
 # Natural-language vibe playlist
-curl -X POST http://localhost:8080/v1/recommend/tracks \
+curl -X POST http://localhost:8080/v1/recommend/recordings \
   -H 'content-type: application/json' \
   -d '{
     "moods": [{"value": "rainy day tokyo jazz cafe", "weight": 1.0}],
@@ -124,7 +124,7 @@ curl -X POST http://localhost:8080/v1/recommend/tracks \
   }'
 
 # Artist + vibe steering with negative seed
-curl -X POST http://localhost:8080/v1/recommend/tracks \
+curl -X POST http://localhost:8080/v1/recommend/recordings \
   -H 'content-type: application/json' \
   -d '{
     "artists": [{"value": "Khruangbin", "weight": 1.0}],
@@ -132,6 +132,16 @@ curl -X POST http://localhost:8080/v1/recommend/tracks \
     "genres": [{"value": "metal", "weight": -0.8}],
     "diversity": 0.35,
     "limit": 10
+  }'
+
+# Batch resolve (artist name, recording ISRC, release-group UPC)
+curl -X POST http://localhost:8080/v1/resolve \
+  -H 'content-type: application/json' \
+  -d '{
+    "queries": [
+      {"type": "artist", "value": "Ichiko Aoba"},
+      {"type": "release_group", "value": "634904078164"}
+    ]
   }'
 ```
 

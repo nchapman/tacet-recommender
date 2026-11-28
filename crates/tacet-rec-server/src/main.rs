@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 use tacet_rec::{
-    AlbumRecommendOptions, ArtistRecommendOptions, AudioFilters, ColdTrackSeed, LoadOptions,
-    RecError, RecommenderEngine, ResolveQuery, SeedSpec, SeedType, TrackRecommendOptions,
-    WeightedSeed,
+    ArtistRecommendOptions, AudioFilters, ColdRecordingSeed, LoadOptions, RecError,
+    RecommenderEngine, RecordingRecommendOptions, ReleaseGroupRecommendOptions, ResolveQuery,
+    SeedSpec, SeedType, WeightedSeed,
 };
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 
@@ -35,7 +35,7 @@ struct Args {
     #[arg(long, env = "TACET_REC_API_KEY")]
     api_key: Option<String>,
 
-    /// Minimize RAM usage (lazy single-session ONNX without arenas, smaller caches, no SQLite mmap)
+    /// Minimize RAM usage (ephemeral ONNX+tokenizer, smaller caches, no SQLite mmap)
     #[arg(long, env = "TACET_LOW_MEMORY", default_value_t = false)]
     low_memory: bool,
 }
@@ -130,8 +130,7 @@ async fn timing_and_auth_mw(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SimilarTracksQuery {
+struct SimilarRecordingsQuery {
     id: String,
     #[serde(default = "default_limit_20")]
     limit: usize,
@@ -140,7 +139,7 @@ struct SimilarTracksQuery {
     #[serde(default = "default_two")]
     artist_spacing: usize,
     #[serde(default = "default_two")]
-    max_per_album: usize,
+    max_per_release_group: usize,
     #[serde(default)]
     novelty: f32,
     #[serde(default)]
@@ -148,8 +147,7 @@ struct SimilarTracksQuery {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SimilarAlbumsQuery {
+struct SimilarReleaseGroupsQuery {
     id: String,
     #[serde(default = "default_limit_20")]
     limit: usize,
@@ -162,7 +160,6 @@ struct SimilarAlbumsQuery {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SimilarArtistsQuery {
     id: String,
     #[serde(default = "default_limit_20")]
@@ -174,20 +171,19 @@ struct SimilarArtistsQuery {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RecommendTracksBody {
+struct RecommendRecordingsBody {
     #[serde(default)]
-    tracks: Vec<WeightedSeed>,
+    recordings: Vec<WeightedSeed>,
     #[serde(default)]
     artists: Vec<WeightedSeed>,
     #[serde(default)]
-    albums: Vec<WeightedSeed>,
+    release_groups: Vec<WeightedSeed>,
     #[serde(default)]
     genres: Vec<WeightedSeed>,
     #[serde(default)]
     moods: Vec<WeightedSeed>,
     #[serde(default)]
-    cold_tracks: Vec<ColdTrackSeed>,
+    cold_recordings: Vec<ColdRecordingSeed>,
     #[serde(default = "default_limit_20")]
     limit: usize,
     #[serde(default = "default_two")]
@@ -195,35 +191,34 @@ struct RecommendTracksBody {
     #[serde(default = "default_two")]
     artist_spacing: usize,
     #[serde(default = "default_two")]
-    max_per_album: usize,
+    max_per_release_group: usize,
     #[serde(default)]
     novelty: f32,
     #[serde(default)]
     diversity: f32,
     #[serde(default)]
-    exclude_track_ids: Vec<String>,
+    exclude_recording_mbids: Vec<String>,
     audio_filters: Option<AudioFilters>,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RecommendAlbumsBody {
+struct RecommendReleaseGroupsBody {
     #[serde(default)]
-    tracks: Vec<WeightedSeed>,
+    recordings: Vec<WeightedSeed>,
     #[serde(default)]
     artists: Vec<WeightedSeed>,
     #[serde(default)]
-    albums: Vec<WeightedSeed>,
+    release_groups: Vec<WeightedSeed>,
     #[serde(default)]
     genres: Vec<WeightedSeed>,
     #[serde(default)]
     moods: Vec<WeightedSeed>,
     #[serde(default)]
-    cold_tracks: Vec<ColdTrackSeed>,
+    cold_recordings: Vec<ColdRecordingSeed>,
     #[serde(default = "default_limit_20")]
     limit: usize,
-    #[serde(default = "default_album_types")]
-    album_types: Option<Vec<String>>,
+    #[serde(default = "default_primary_types")]
+    primary_types: Option<Vec<String>>,
     #[serde(default = "default_six")]
     min_tracks: i64,
     release_year_min: Option<i32>,
@@ -231,7 +226,7 @@ struct RecommendAlbumsBody {
     #[serde(default = "default_one")]
     max_per_artist: usize,
     #[serde(default)]
-    exclude_album_ids: Vec<String>,
+    exclude_release_group_mbids: Vec<String>,
     #[serde(default = "default_true")]
     deduplicate_editions: bool,
     #[serde(default = "default_true")]
@@ -243,24 +238,23 @@ struct RecommendAlbumsBody {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RecommendArtistsBody {
     #[serde(default)]
-    tracks: Vec<WeightedSeed>,
+    recordings: Vec<WeightedSeed>,
     #[serde(default)]
     artists: Vec<WeightedSeed>,
     #[serde(default)]
-    albums: Vec<WeightedSeed>,
+    release_groups: Vec<WeightedSeed>,
     #[serde(default)]
     genres: Vec<WeightedSeed>,
     #[serde(default)]
     moods: Vec<WeightedSeed>,
     #[serde(default)]
-    cold_tracks: Vec<ColdTrackSeed>,
+    cold_recordings: Vec<ColdRecordingSeed>,
     #[serde(default = "default_limit_20")]
     limit: usize,
     #[serde(default)]
-    exclude_artist_ids: Vec<String>,
+    exclude_artist_mbids: Vec<String>,
     #[serde(default)]
     min_followers: i64,
     #[serde(default = "default_true")]
@@ -270,14 +264,13 @@ struct RecommendArtistsBody {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RecommendNextBody {
     #[serde(default)]
-    recent_tracks: Vec<String>,
+    recent_recordings: Vec<String>,
     #[serde(default)]
-    skipped_tracks: Vec<String>,
+    skipped_recordings: Vec<String>,
     #[serde(default)]
-    exclude_track_ids: Vec<String>,
+    exclude_recording_mbids: Vec<String>,
     #[serde(default = "default_limit_10")]
     limit: usize,
     #[serde(default = "default_two")]
@@ -316,20 +309,20 @@ fn default_true() -> bool {
 fn default_div_35() -> f32 {
     0.35
 }
-fn default_album_types() -> Option<Vec<String>> {
+fn default_primary_types() -> Option<Vec<String>> {
     Some(vec!["album".to_string()])
 }
 
 fn collect_seeds(
-    tracks: Vec<WeightedSeed>,
+    recordings: Vec<WeightedSeed>,
     artists: Vec<WeightedSeed>,
-    albums: Vec<WeightedSeed>,
+    release_groups: Vec<WeightedSeed>,
     genres: Vec<WeightedSeed>,
     moods: Vec<WeightedSeed>,
-    cold_tracks: &[ColdTrackSeed],
+    cold_recordings: &[ColdRecordingSeed],
 ) -> Result<Vec<SeedSpec>, ApiError> {
     let mut seeds = Vec::with_capacity(
-        tracks.len() + artists.len() + albums.len() + genres.len() + moods.len(),
+        recordings.len() + artists.len() + release_groups.len() + genres.len() + moods.len(),
     );
     let mut push_group = |ty: SeedType, items: Vec<WeightedSeed>| -> Result<(), ApiError> {
         for s in items {
@@ -348,20 +341,21 @@ fn collect_seeds(
         }
         Ok(())
     };
-    push_group(SeedType::Track, tracks)?;
+    push_group(SeedType::Recording, recordings)?;
     push_group(SeedType::Artist, artists)?;
-    push_group(SeedType::Album, albums)?;
+    push_group(SeedType::ReleaseGroup, release_groups)?;
     push_group(SeedType::Genre, genres)?;
     push_group(SeedType::Mood, moods)?;
 
-    if seeds.is_empty() && cold_tracks.is_empty() {
+    if seeds.is_empty() && cold_recordings.is_empty() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "missing_seeds",
             "At least one seed is required".into(),
         ));
     }
-    let has_pos = seeds.iter().any(|s| s.weight > 0.0) || cold_tracks.iter().any(|c| c.weight > 0.0);
+    let has_pos =
+        seeds.iter().any(|s| s.weight > 0.0) || cold_recordings.iter().any(|c| c.weight > 0.0);
     if !has_pos {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -377,7 +371,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "bundle": stats,
-        "authEnabled": state.api_key.is_some(),
+        "auth_enabled": state.api_key.is_some(),
     }))
 }
 
@@ -387,7 +381,7 @@ async fn ready() -> Json<serde_json::Value> {
 
 async fn list_genres(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "modelVersion": state.engine.model_version,
+        "model_version": state.engine.model_version,
         "genres": state.engine.list_genres(),
     }))
 }
@@ -407,31 +401,31 @@ async fn resolve(
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
-async fn similar_tracks(
+async fn similar_recordings(
     State(state): State<AppState>,
-    Query(q): Query<SimilarTracksQuery>,
+    Query(q): Query<SimilarRecordingsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let opts = TrackRecommendOptions {
+    let opts = RecordingRecommendOptions {
         limit: q.limit.clamp(1, 200),
         max_per_artist: q.max_per_artist.min(50),
         artist_spacing: q.artist_spacing.min(20),
-        max_per_album: q.max_per_album.min(50),
+        max_per_release_group: q.max_per_release_group.min(50),
         novelty: q.novelty.clamp(-1.0, 2.0),
         diversity: q.diversity.clamp(0.0, 1.0),
         ..Default::default()
     };
     let eng = state.engine.clone();
-    let resp = tokio::task::spawn_blocking(move || eng.similar_tracks(&q.id, &opts))
+    let resp = tokio::task::spawn_blocking(move || eng.similar_recordings(&q.id, &opts))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
-async fn similar_albums(
+async fn similar_release_groups(
     State(state): State<AppState>,
-    Query(q): Query<SimilarAlbumsQuery>,
+    Query(q): Query<SimilarReleaseGroupsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let opts = AlbumRecommendOptions {
+    let opts = ReleaseGroupRecommendOptions {
         limit: q.limit.clamp(1, 100),
         peer_scale: q.peer_scale,
         exclude_seed_artists: !q.include_seed_artist,
@@ -439,7 +433,7 @@ async fn similar_albums(
         ..Default::default()
     };
     let eng = state.engine.clone();
-    let resp = tokio::task::spawn_blocking(move || eng.similar_albums(&q.id, &opts))
+    let resp = tokio::task::spawn_blocking(move || eng.similar_release_groups(&q.id, &opts))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
@@ -462,57 +456,57 @@ async fn similar_artists(
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
-async fn recommend_tracks(
+async fn recommend_recordings(
     State(state): State<AppState>,
-    Json(body): Json<RecommendTracksBody>,
+    Json(body): Json<RecommendRecordingsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let seeds = collect_seeds(
-        body.tracks,
+        body.recordings,
         body.artists,
-        body.albums,
+        body.release_groups,
         body.genres,
         body.moods,
-        &body.cold_tracks,
+        &body.cold_recordings,
     )?;
-    let opts = TrackRecommendOptions {
+    let opts = RecordingRecommendOptions {
         limit: body.limit.clamp(1, 200),
         max_per_artist: body.max_per_artist.min(50),
         artist_spacing: body.artist_spacing.min(20),
-        max_per_album: body.max_per_album.min(50),
+        max_per_release_group: body.max_per_release_group.min(50),
         novelty: body.novelty.clamp(-1.0, 2.0),
         diversity: body.diversity.clamp(0.0, 1.0),
-        exclude_track_ids: body.exclude_track_ids,
+        exclude_recording_mbids: body.exclude_recording_mbids,
         audio_filters: body.audio_filters,
         ..Default::default()
     };
     let eng = state.engine.clone();
-    let cold = body.cold_tracks;
-    let resp = tokio::task::spawn_blocking(move || eng.recommend_tracks(&seeds, &cold, &opts))
+    let cold = body.cold_recordings;
+    let resp = tokio::task::spawn_blocking(move || eng.recommend_recordings(&seeds, &cold, &opts))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
-async fn recommend_albums(
+async fn recommend_release_groups(
     State(state): State<AppState>,
-    Json(body): Json<RecommendAlbumsBody>,
+    Json(body): Json<RecommendReleaseGroupsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let seeds = collect_seeds(
-        body.tracks,
+        body.recordings,
         body.artists,
-        body.albums,
+        body.release_groups,
         body.genres,
         body.moods,
-        &body.cold_tracks,
+        &body.cold_recordings,
     )?;
-    let opts = AlbumRecommendOptions {
+    let opts = ReleaseGroupRecommendOptions {
         limit: body.limit.clamp(1, 200),
-        album_types: body.album_types,
+        primary_types: body.primary_types,
         min_tracks: body.min_tracks.clamp(0, 200),
         release_year_min: body.release_year_min,
         release_year_max: body.release_year_max,
         max_per_artist: body.max_per_artist.min(50),
-        exclude_album_ids: body.exclude_album_ids,
+        exclude_release_group_mbids: body.exclude_release_group_mbids,
         deduplicate_editions: body.deduplicate_editions,
         peer_scale: body.peer_scale,
         exclude_seed_artists: body.exclude_seed_artists,
@@ -520,10 +514,13 @@ async fn recommend_albums(
         ..Default::default()
     };
     let eng = state.engine.clone();
-    let cold = body.cold_tracks;
-    let resp = tokio::task::spawn_blocking(move || eng.recommend_albums(&seeds, &cold, &opts))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    let cold = body.cold_recordings;
+    let resp =
+        tokio::task::spawn_blocking(move || eng.recommend_release_groups(&seeds, &cold, &opts))
+            .await
+            .map_err(|e| {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string())
+            })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -532,23 +529,23 @@ async fn recommend_artists(
     Json(body): Json<RecommendArtistsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let seeds = collect_seeds(
-        body.tracks,
+        body.recordings,
         body.artists,
-        body.albums,
+        body.release_groups,
         body.genres,
         body.moods,
-        &body.cold_tracks,
+        &body.cold_recordings,
     )?;
     let opts = ArtistRecommendOptions {
         limit: body.limit.clamp(1, 200),
-        exclude_artist_ids: body.exclude_artist_ids,
+        exclude_artist_mbids: body.exclude_artist_mbids,
         min_followers: body.min_followers.max(0),
         peer_scale: body.peer_scale,
         diversity: body.diversity.clamp(0.0, 1.0),
         ..Default::default()
     };
     let eng = state.engine.clone();
-    let cold = body.cold_tracks;
+    let cold = body.cold_recordings;
     let resp = tokio::task::spawn_blocking(move || eng.recommend_artists(&seeds, &cold, &opts))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
@@ -559,18 +556,18 @@ async fn recommend_next(
     State(state): State<AppState>,
     Json(body): Json<RecommendNextBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let opts = TrackRecommendOptions {
+    let opts = RecordingRecommendOptions {
         limit: body.limit.clamp(1, 100),
         max_per_artist: body.max_per_artist.min(50),
         artist_spacing: body.artist_spacing.min(20),
         novelty: body.novelty.clamp(-1.0, 2.0),
         diversity: body.diversity.clamp(0.0, 1.0),
-        exclude_track_ids: body.exclude_track_ids,
+        exclude_recording_mbids: body.exclude_recording_mbids,
         ..Default::default()
     };
     let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        eng.recommend_next(&body.recent_tracks, &body.skipped_tracks, &opts)
+        eng.recommend_next(&body.recent_recordings, &body.skipped_recordings, &opts)
     })
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
@@ -583,11 +580,14 @@ fn build_router(state: AppState) -> Router {
         .route("/ready", get(ready))
         .route("/v1/genres", get(list_genres))
         .route("/v1/resolve", post(resolve))
-        .route("/v1/similar/tracks", get(similar_tracks))
-        .route("/v1/similar/albums", get(similar_albums))
+        .route("/v1/similar/recordings", get(similar_recordings))
+        .route("/v1/similar/release-groups", get(similar_release_groups))
         .route("/v1/similar/artists", get(similar_artists))
-        .route("/v1/recommend/tracks", post(recommend_tracks))
-        .route("/v1/recommend/albums", post(recommend_albums))
+        .route("/v1/recommend/recordings", post(recommend_recordings))
+        .route(
+            "/v1/recommend/release-groups",
+            post(recommend_release_groups),
+        )
         .route("/v1/recommend/artists", post(recommend_artists))
         .route("/v1/recommend/next", post(recommend_next))
         .layer(middleware::from_fn_with_state(
@@ -624,13 +624,13 @@ async fn main() -> anyhow::Result<()> {
     )?);
     let stats = engine.stats();
     tracing::info!(
-        "Loaded {} ({}) in {:.2}s: tracks={} albums={} lps={} artists={} vibe={} acarec={}",
+        "Loaded {} ({}) in {:.2}s: recordings={} release_groups={} studio_release_groups={} artists={} vibe={} acarec={}",
         stats.model_version,
         stats.storage_format,
         t0.elapsed().as_secs_f64(),
-        stats.tracks,
-        stats.albums,
-        stats.studio_albums,
+        stats.recordings,
+        stats.release_groups,
+        stats.studio_release_groups,
         stats.artists,
         stats.vibe_loaded,
         stats.acarec_loaded,

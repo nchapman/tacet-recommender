@@ -2,8 +2,8 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tacet_rec::{
-    AlbumRecommendOptions, ArtistRecommendOptions, ColdTrackSeed, RecommenderEngine, SeedSpec,
-    SeedType, TrackRecommendOptions,
+    ArtistRecommendOptions, ColdRecordingSeed, RecommenderEngine, RecordingRecommendOptions,
+    ReleaseGroupRecommendOptions, SeedSpec, SeedType,
 };
 
 #[derive(Deserialize)]
@@ -134,8 +134,8 @@ fn golden_parity_v8_2_lite() {
     af.insert("danceability".to_string(), 0.35);
     af.insert("acousticness".to_string(), 0.85);
     let ac = eng
-        .predict_cold_track(&ColdTrackSeed {
-            artist_id: Some(rh.clone()),
+        .predict_cold_recording(&ColdRecordingSeed {
+            artist_mbid: Some(rh.clone()),
             artist_name: None,
             title: Some("Acoustic Test Ballad (Acoustic)".to_string()),
             genres: vec!["art rock".to_string(), "alternative rock".to_string()],
@@ -185,67 +185,67 @@ fn golden_parity_v8_2_lite() {
         .unwrap()
         .artists
         .into_iter()
-        .map(|a| a.artist_id)
+        .map(|a| a.artist_mbid)
         .collect();
     let art_ov = overlap(&sim_art, &fixture.queries.similar_artists_fishmans);
     assert!(art_ov >= 7, "similar_artists overlap too low: {art_ov}/10");
 
     let sim_alb: Vec<String> = eng
-        .similar_albums(
+        .similar_release_groups(
             alb0,
-            &AlbumRecommendOptions {
+            &ReleaseGroupRecommendOptions {
                 limit: 10,
                 exclude_seed_artists: true,
                 ..Default::default()
             },
         )
         .unwrap()
-        .albums
+        .release_groups
         .into_iter()
-        .map(|a| a.album_id)
+        .map(|a| a.release_group_mbid)
         .collect();
     let alb_ov = overlap(&sim_alb, &fixture.queries.similar_albums_alb0);
-    assert!(alb_ov >= 7, "similar_albums overlap too low: {alb_ov}/10");
+    assert!(alb_ov >= 7, "similar_release_groups overlap too low: {alb_ov}/10");
 
     let sim_trk: Vec<String> = eng
-        .similar_tracks(
+        .similar_recordings(
             trk0,
-            &TrackRecommendOptions {
+            &RecordingRecommendOptions {
                 limit: 10,
                 ..Default::default()
             },
         )
         .unwrap()
-        .tracks
+        .recordings
         .into_iter()
-        .map(|t| t.track_id)
+        .map(|t| t.recording_mbid)
         .collect();
     let trk_ov = overlap(&sim_trk, &fixture.queries.similar_tracks_trk0);
-    assert!(trk_ov >= 8, "similar_tracks overlap too low: {trk_ov}/10");
+    assert!(trk_ov >= 8, "similar_recordings overlap too low: {trk_ov}/10");
 
     let vibe_res: Vec<String> = eng
-        .recommend_tracks(
+        .recommend_recordings(
             &[SeedSpec {
                 entity_type: SeedType::Mood,
                 value: "rainy day tokyo jazz cafe".to_string(),
                 weight: 1.0,
             }],
             &[],
-            &TrackRecommendOptions {
+            &RecordingRecommendOptions {
                 limit: 10,
                 ..Default::default()
             },
         )
         .unwrap()
-        .tracks
+        .recordings
         .into_iter()
-        .map(|t| t.track_id)
+        .map(|t| t.recording_mbid)
         .collect();
     let vibe_ov = overlap(&vibe_res, &fixture.queries.vibe_tokyo_jazz);
     assert!(vibe_ov >= 8, "vibe_tokyo_jazz overlap too low: {vibe_ov}/10");
 
     let mix_res: Vec<String> = eng
-        .recommend_tracks(
+        .recommend_recordings(
             &[
                 SeedSpec {
                     entity_type: SeedType::Artist,
@@ -259,21 +259,21 @@ fn golden_parity_v8_2_lite() {
                 },
             ],
             &[],
-            &TrackRecommendOptions {
+            &RecordingRecommendOptions {
                 limit: 10,
                 ..Default::default()
             },
         )
         .unwrap()
-        .tracks
+        .recordings
         .into_iter()
-        .map(|t| t.track_id)
+        .map(|t| t.recording_mbid)
         .collect();
     let mix_ov = overlap(&mix_res, &fixture.queries.khr_plus_groove);
     assert!(mix_ov >= 7, "khr_plus_groove overlap too low: {mix_ov}/10");
 
     let neg_res: Vec<String> = eng
-        .recommend_tracks(
+        .recommend_recordings(
             &[
                 SeedSpec {
                     entity_type: SeedType::Artist,
@@ -287,15 +287,15 @@ fn golden_parity_v8_2_lite() {
                 },
             ],
             &[],
-            &TrackRecommendOptions {
+            &RecordingRecommendOptions {
                 limit: 10,
                 ..Default::default()
             },
         )
         .unwrap()
-        .tracks
+        .recordings
         .into_iter()
-        .map(|t| t.track_id)
+        .map(|t| t.recording_mbid)
         .collect();
     let neg_ov = overlap(&neg_res, &fixture.queries.rh_minus_khr);
     assert!(neg_ov >= 7, "rh_minus_khr overlap too low: {neg_ov}/10");

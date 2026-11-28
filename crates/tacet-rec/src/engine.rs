@@ -13,10 +13,11 @@ use crate::math::{dot_f32, l2_normalize_inplace};
 use crate::npy::MmapNpy;
 use crate::sqlite::MetadataStore;
 use crate::types::{
-    AlbumItem, AlbumRecommendOptions, AlbumRecommendationResponse, ArtistItem,
-    ArtistRecommendOptions, ArtistRecommendationResponse, ArtistRef, BundleStats, ColdTrackSeed,
-    GenreCount, ResolveQuery, ResolveResponse, ResolveResultItem, ResolvedSeedInfo, SeedSpec,
-    SeedType, TrackItem, TrackRecommendOptions, TrackRecommendationResponse, UnresolvedSeed,
+    ArtistItem, ArtistRecommendOptions, ArtistRecommendationResponse, ArtistRef, BundleStats,
+    ColdRecordingSeed, GenreCount, RecordingItem, RecordingRecommendOptions,
+    RecordingRecommendationResponse, ReleaseGroupItem, ReleaseGroupRecommendOptions,
+    ReleaseGroupRecommendationResponse, ResolveQuery, ResolveResponse, ResolveResultItem,
+    ResolvedSeedInfo, SeedSpec, SeedType, UnresolvedSeed,
 };
 use crate::vibe::OnnxVibeEncoder;
 use serde::Deserialize;
@@ -195,9 +196,9 @@ impl RecommenderEngine {
             model_version: self.model_version.clone(),
             storage_format: self.storage_format.clone(),
             dim: self.dim,
-            tracks: self.track_ids.len(),
-            albums: self.album_ids.len(),
-            studio_albums: self.album_lp_ids.len(),
+            recordings: self.track_ids.len(),
+            release_groups: self.album_ids.len(),
+            studio_release_groups: self.album_lp_ids.len(),
             artists: self.artist_ids.len(),
             genres: self.genre_ids.len(),
             vibe_loaded: self.vibe.is_some(),
@@ -211,7 +212,7 @@ impl RecommenderEngine {
             .iter()
             .map(|g| GenreCount {
                 genre: g.clone(),
-                track_count: self
+                recording_count: self
                     .genre_counts
                     .get(&g.to_lowercase())
                     .copied()
@@ -219,8 +220,8 @@ impl RecommenderEngine {
             })
             .collect();
         out.sort_by(|a, b| {
-            b.track_count
-                .cmp(&a.track_count)
+            b.recording_count
+                .cmp(&a.recording_count)
                 .then_with(|| a.genre.cmp(&b.genre))
         });
         out
@@ -242,7 +243,10 @@ impl RecommenderEngine {
         self.track_emb.dot_subset(idxs, q_vec)
     }
 
-    pub fn predict_cold_track(&self, seed: &ColdTrackSeed) -> Result<Option<(Vec<f32>, String)>> {
+    pub fn predict_cold_recording(
+        &self,
+        seed: &ColdRecordingSeed,
+    ) -> Result<Option<(Vec<f32>, String)>> {
         let artist_id = self.resolve_artist_id_from_cold_seed(seed);
         let Some(aid) = artist_id else {
             return Ok(None);
@@ -310,8 +314,8 @@ impl RecommenderEngine {
         Ok(None)
     }
 
-    fn resolve_artist_id_from_cold_seed(&self, seed: &ColdTrackSeed) -> Option<String> {
-        if let Some(ref aid) = seed.artist_id
+    fn resolve_artist_id_from_cold_seed(&self, seed: &ColdRecordingSeed) -> Option<String> {
+        if let Some(ref aid) = seed.artist_mbid
             && let Some(canon) = self.resolve_artist_id(aid)
         {
             return Some(canon);
@@ -434,12 +438,12 @@ impl RecommenderEngine {
         for q in queries {
             let st = q.seed_type.trim().to_lowercase();
             let (canon, basis) = match st.as_str() {
-                "track" => match self.resolve_track_id(&q.value) {
-                    Some(id) => (Some(id), Some("track".to_string())),
+                "recording" => match self.resolve_track_id(&q.value) {
+                    Some(id) => (Some(id), Some("recording".to_string())),
                     None => (None, None),
                 },
-                "album" => match self.resolve_album_id(&q.value) {
-                    Some(id) => (Some(id), Some("album".to_string())),
+                "release_group" | "release-group" => match self.resolve_album_id(&q.value) {
+                    Some(id) => (Some(id), Some("release_group".to_string())),
                     None => (None, None),
                 },
                 "artist" => match self.resolve_artist_id(&q.value) {
@@ -459,7 +463,7 @@ impl RecommenderEngine {
                 seed_type: q.seed_type.clone(),
                 value: q.value.clone(),
                 resolved: canon.is_some(),
-                canonical_id: canon,
+                canonical_mbid: canon,
                 basis,
             });
         }
@@ -475,29 +479,29 @@ impl RecommenderEngine {
             return None;
         }
         match seed.entity_type {
-            SeedType::Track => {
+            SeedType::Recording => {
                 let tid = self.resolve_track_id(val)?;
                 let idx = self.track_ids.get_index(&tid)?;
                 Some(ResolvedSeed {
                     vector: self.track_emb.get_row(idx),
                     weight: seed.weight,
-                    basis: "track".to_string(),
+                    basis: "recording".to_string(),
                     exclude_track_id: Some(tid.clone()),
                     resolved_entity_id: Some(tid),
-                    seed_type: SeedType::Track,
+                    seed_type: SeedType::Recording,
                     raw_value: val.to_string(),
                 })
             }
-            SeedType::Album => {
+            SeedType::ReleaseGroup => {
                 let aid = self.resolve_album_id(val)?;
                 let idx = self.album_ids.get_index(&aid)?;
                 Some(ResolvedSeed {
                     vector: self.album_emb.get_row(idx),
                     weight: seed.weight,
-                    basis: "album".to_string(),
+                    basis: "release_group".to_string(),
                     exclude_track_id: None,
                     resolved_entity_id: Some(aid),
-                    seed_type: SeedType::Album,
+                    seed_type: SeedType::ReleaseGroup,
                     raw_value: val.to_string(),
                 })
             }
@@ -539,7 +543,7 @@ impl RecommenderEngine {
                     raw_value: val.to_string(),
                 })
             }
-            SeedType::ColdTrack => None,
+            SeedType::ColdRecording => None,
         }
     }
 
@@ -547,7 +551,7 @@ impl RecommenderEngine {
     fn resolve_all_seeds(
         &self,
         seeds: &[SeedSpec],
-        cold_tracks: &[ColdTrackSeed],
+        cold_recordings: &[ColdRecordingSeed],
     ) -> (
         Option<Vec<f32>>,
         Vec<ResolvedSeed>,
@@ -567,7 +571,7 @@ impl RecommenderEngine {
                     value: rs.raw_value.clone(),
                     weight: rs.weight,
                     basis: rs.basis.clone(),
-                    resolved_entity_id: rs.resolved_entity_id.clone(),
+                    resolved_mbid: rs.resolved_entity_id.clone(),
                 });
                 if rs.weight > 0.0 {
                     pos.push(rs);
@@ -582,14 +586,14 @@ impl RecommenderEngine {
             }
         }
 
-        for ct in cold_tracks {
+        for ct in cold_recordings {
             let label = ct
                 .title
                 .clone()
                 .or_else(|| ct.artist_name.clone())
-                .or_else(|| ct.artist_id.clone())
-                .unwrap_or_else(|| "cold_track".to_string());
-            if let Ok(Some((vec, basis))) = self.predict_cold_track(ct) {
+                .or_else(|| ct.artist_mbid.clone())
+                .unwrap_or_else(|| "cold_recording".to_string());
+            if let Ok(Some((vec, basis))) = self.predict_cold_recording(ct) {
                 let aid = self.resolve_artist_id_from_cold_seed(ct);
                 let rs = ResolvedSeed {
                     vector: vec,
@@ -597,15 +601,15 @@ impl RecommenderEngine {
                     basis: basis.clone(),
                     exclude_track_id: None,
                     resolved_entity_id: aid.clone(),
-                    seed_type: SeedType::ColdTrack,
+                    seed_type: SeedType::ColdRecording,
                     raw_value: label.clone(),
                 };
                 resolved_info.push(ResolvedSeedInfo {
-                    seed_type: "cold_track".to_string(),
+                    seed_type: "cold_recording".to_string(),
                     value: label,
                     weight: ct.weight,
                     basis,
-                    resolved_entity_id: aid,
+                    resolved_mbid: aid,
                 });
                 if rs.weight > 0.0 {
                     pos.push(rs);
@@ -614,7 +618,7 @@ impl RecommenderEngine {
                 }
             } else {
                 unresolved.push(UnresolvedSeed {
-                    seed_type: "cold_track".to_string(),
+                    seed_type: "cold_recording".to_string(),
                     value: label,
                 });
             }
@@ -895,30 +899,30 @@ impl RecommenderEngine {
         Ok((idxs, scores))
     }
 
-    pub fn similar_tracks(
+    pub fn similar_recordings(
         &self,
         id: &str,
-        opts: &TrackRecommendOptions,
-    ) -> Result<TrackRecommendationResponse> {
+        opts: &RecordingRecommendOptions,
+    ) -> Result<RecordingRecommendationResponse> {
         let seeds = vec![SeedSpec {
-            entity_type: SeedType::Track,
+            entity_type: SeedType::Recording,
             value: id.to_string(),
             weight: 1.0,
         }];
-        self.recommend_tracks(&seeds, &[], opts)
+        self.recommend_recordings(&seeds, &[], opts)
     }
 
-    pub fn similar_albums(
+    pub fn similar_release_groups(
         &self,
         id: &str,
-        opts: &AlbumRecommendOptions,
-    ) -> Result<AlbumRecommendationResponse> {
+        opts: &ReleaseGroupRecommendOptions,
+    ) -> Result<ReleaseGroupRecommendationResponse> {
         let seeds = vec![SeedSpec {
-            entity_type: SeedType::Album,
+            entity_type: SeedType::ReleaseGroup,
             value: id.to_string(),
             weight: 1.0,
         }];
-        self.recommend_albums(&seeds, &[], opts)
+        self.recommend_release_groups(&seeds, &[], opts)
     }
 
     pub fn similar_artists(
@@ -936,53 +940,53 @@ impl RecommenderEngine {
 
     pub fn recommend_next(
         &self,
-        recent_tracks: &[String],
-        skipped_tracks: &[String],
-        opts: &TrackRecommendOptions,
-    ) -> Result<TrackRecommendationResponse> {
-        if recent_tracks.is_empty() {
+        recent_recordings: &[String],
+        skipped_recordings: &[String],
+        opts: &RecordingRecommendOptions,
+    ) -> Result<RecordingRecommendationResponse> {
+        if recent_recordings.is_empty() {
             return Err(RecError::InvalidRequest(
-                "recentTracks cannot be empty".into(),
+                "recent_recordings cannot be empty".into(),
             ));
         }
-        let mut seeds = Vec::with_capacity(recent_tracks.len() + skipped_tracks.len());
-        let n_rec = recent_tracks.len();
-        for (i, tid) in recent_tracks.iter().enumerate() {
+        let mut seeds = Vec::with_capacity(recent_recordings.len() + skipped_recordings.len());
+        let n_rec = recent_recordings.len();
+        for (i, tid) in recent_recordings.iter().enumerate() {
             let recency_w = 0.70f32.powi((n_rec - 1 - i) as i32);
             seeds.push(SeedSpec {
-                entity_type: SeedType::Track,
+                entity_type: SeedType::Recording,
                 value: tid.clone(),
                 weight: recency_w,
             });
         }
-        for tid in skipped_tracks {
+        for tid in skipped_recordings {
             seeds.push(SeedSpec {
-                entity_type: SeedType::Track,
+                entity_type: SeedType::Recording,
                 value: tid.clone(),
                 weight: -3.0,
             });
         }
-        self.recommend_tracks(&seeds, &[], opts)
+        self.recommend_recordings(&seeds, &[], opts)
     }
 
-    pub fn recommend_tracks(
+    pub fn recommend_recordings(
         &self,
         seeds: &[SeedSpec],
-        cold_tracks: &[ColdTrackSeed],
-        opts: &TrackRecommendOptions,
-    ) -> Result<TrackRecommendationResponse> {
+        cold_recordings: &[ColdRecordingSeed],
+        opts: &RecordingRecommendOptions,
+    ) -> Result<RecordingRecommendationResponse> {
         if let Some(ref af) = opts.audio_filters {
             af.validate().map_err(RecError::InvalidRequest)?;
         }
         let (query_opt, pos, neg, resolved_info, unresolved) =
-            self.resolve_all_seeds(seeds, cold_tracks);
+            self.resolve_all_seeds(seeds, cold_recordings);
         let Some(q_vec) = query_opt else {
-            return Ok(TrackRecommendationResponse {
+            return Ok(RecordingRecommendationResponse {
                 model_version: self.model_version.clone(),
                 basis: "none".to_string(),
                 resolved_seeds: resolved_info,
                 unresolved_seeds: unresolved,
-                tracks: Vec::new(),
+                recordings: Vec::new(),
             });
         };
 
@@ -998,7 +1002,7 @@ impl RecommenderEngine {
         let mut pos_mood_texts: Vec<String> = Vec::new();
         let mut pos_seed_artist_ids: HashSet<String> = HashSet::new();
 
-        for ex in &opts.exclude_track_ids {
+        for ex in &opts.exclude_recording_mbids {
             excluded.insert(ex.clone());
             if let Some(canon) = self.resolve_track_id(ex) {
                 excluded.insert(canon);
@@ -1025,17 +1029,17 @@ impl RecommenderEngine {
             }
             if let Some(ref eid) = rs.resolved_entity_id {
                 match rs.seed_type {
-                    SeedType::Artist | SeedType::ColdTrack => {
+                    SeedType::Artist | SeedType::ColdRecording => {
                         pos_seed_artist_ids.insert(eid.clone());
                     }
-                    SeedType::Track => {
+                    SeedType::Recording => {
                         if let Some(tm) = self.metadata.get_track(eid) {
                             for a in &tm.artist_ids {
                                 pos_seed_artist_ids.insert(a.clone());
                             }
                         }
                     }
-                    SeedType::Album => {
+                    SeedType::ReleaseGroup => {
                         if let Some(am) = self.metadata.get_album(eid) {
                             for a in &am.artist_ids {
                                 pos_seed_artist_ids.insert(a.clone());
@@ -1065,12 +1069,12 @@ impl RecommenderEngine {
         let (cand_idxs, base_scores) =
             self.search_ann(&q_vec, &self.track_emb, &self.track_ann, pool_k)?;
         if cand_idxs.is_empty() {
-            return Ok(TrackRecommendationResponse {
+            return Ok(RecordingRecommendationResponse {
                 model_version: self.model_version.clone(),
                 basis,
                 resolved_seeds: resolved_info,
                 unresolved_seeds: unresolved,
-                tracks: Vec::new(),
+                recordings: Vec::new(),
             });
         }
 
@@ -1153,7 +1157,7 @@ impl RecommenderEngine {
         let mut recent_artists: VecDeque<HashSet<String>> = VecDeque::new();
         let mut accepted_prim_aids: Vec<String> = Vec::new();
         let mut related_project_slots = 0usize;
-        let mut selected: Vec<TrackItem> = Vec::with_capacity(opts.limit);
+        let mut selected: Vec<RecordingItem> = Vec::with_capacity(opts.limit);
 
         for pos_i in order {
             if selected.len() >= opts.limit {
@@ -1202,9 +1206,9 @@ impl RecommenderEngine {
             {
                 continue;
             }
-            if opts.max_per_album > 0
+            if opts.max_per_release_group > 0
                 && let Some(ref alb_id) = tm.album_id
-                && album_counts.get(alb_id).copied().unwrap_or(0) >= opts.max_per_album
+                && album_counts.get(alb_id).copied().unwrap_or(0) >= opts.max_per_release_group
             {
                 continue;
             }
@@ -1259,7 +1263,7 @@ impl RecommenderEngine {
                 .iter()
                 .enumerate()
                 .map(|(i, aid)| ArtistRef {
-                    id: aid.clone(),
+                    artist_mbid: aid.clone(),
                     name: tm
                         .artist_names
                         .get(i)
@@ -1270,55 +1274,55 @@ impl RecommenderEngine {
             let raw_score = eff_score_map.get(&pos_i).copied().unwrap_or(scores[pos_i]);
             let score = (raw_score * 100_000.0).round() / 100_000.0;
 
-            selected.push(TrackItem {
-                track_id: tm.track_id.clone(),
+            selected.push(RecordingItem {
+                recording_mbid: tm.track_id.clone(),
                 isrc: tm.isrc.clone(),
-                work_id: tm.work_id.clone(),
+                work_mbid: tm.work_id.clone(),
                 title: tm.title.clone(),
                 artists,
-                album_id: tm.album_id.clone(),
-                album_title: tm.album_title.clone(),
+                release_group_mbid: tm.album_id.clone(),
+                release_group_title: tm.album_title.clone(),
                 genres: tm.genres.clone(),
                 audio_features: tm.audio_features.clone(),
                 score,
             });
         }
 
-        Ok(TrackRecommendationResponse {
+        Ok(RecordingRecommendationResponse {
             model_version: self.model_version.clone(),
             basis,
             resolved_seeds: resolved_info,
             unresolved_seeds: unresolved,
-            tracks: selected,
+            recordings: selected,
         })
     }
 
-    pub fn recommend_albums(
+    pub fn recommend_release_groups(
         &self,
         seeds: &[SeedSpec],
-        cold_tracks: &[ColdTrackSeed],
-        opts: &AlbumRecommendOptions,
-    ) -> Result<AlbumRecommendationResponse> {
+        cold_recordings: &[ColdRecordingSeed],
+        opts: &ReleaseGroupRecommendOptions,
+    ) -> Result<ReleaseGroupRecommendationResponse> {
         if let (Some(lo), Some(hi)) = (opts.release_year_min, opts.release_year_max)
             && lo > hi
         {
             return Err(RecError::InvalidRequest(
-                "releaseYearMin must be <= releaseYearMax".into(),
+                "release_year_min must be <= release_year_max".into(),
             ));
         }
         let (query_opt, pos, neg, resolved_info, unresolved) =
-            self.resolve_all_seeds(seeds, cold_tracks);
+            self.resolve_all_seeds(seeds, cold_recordings);
         let Some(query) = query_opt else {
-            return Ok(AlbumRecommendationResponse {
+            return Ok(ReleaseGroupRecommendationResponse {
                 model_version: self.model_version.clone(),
                 resolved_seeds: resolved_info,
                 unresolved_seeds: unresolved,
-                albums: Vec::new(),
+                release_groups: Vec::new(),
             });
         };
 
         let allowed_types: Option<HashSet<String>> = opts
-            .album_types
+            .primary_types
             .as_ref()
             .map(|v| v.iter().map(|s| s.to_lowercase()).collect());
         let studio_lp_mode = allowed_types
@@ -1333,7 +1337,7 @@ impl RecommenderEngine {
         let mut seed_musicology: HashMap<String, f64> = HashMap::new();
         let mut pos_mood_texts: Vec<String> = Vec::new();
 
-        for ex in &opts.exclude_album_ids {
+        for ex in &opts.exclude_release_group_mbids {
             excluded.insert(ex.clone());
             if let Some(c) = self.resolve_album_id(ex) {
                 excluded.insert(c);
@@ -1346,7 +1350,7 @@ impl RecommenderEngine {
             }
             if let Some(ref rid) = rs.resolved_entity_id {
                 match rs.seed_type {
-                    SeedType::Album => {
+                    SeedType::ReleaseGroup => {
                         excluded.insert(rid.clone());
                         if let Some(am) = self.metadata.get_album(rid) {
                             if let Some(ref c) = am.canonical_album_id {
@@ -1374,7 +1378,7 @@ impl RecommenderEngine {
                             }
                         }
                     }
-                    SeedType::Artist | SeedType::ColdTrack => {
+                    SeedType::Artist | SeedType::ColdRecording => {
                         seed_artist_ids.insert(rid.clone());
                         if is_pos && let Some(artm) = self.metadata.get_artist(rid) {
                             if let Some(f) = artm.followers_total {
@@ -1387,7 +1391,7 @@ impl RecommenderEngine {
                             }
                         }
                     }
-                    SeedType::Track => {
+                    SeedType::Recording => {
                         if let Some(tm) = self.metadata.get_track(rid)
                             && let Some(aid) = tm.artist_ids.first()
                         {
@@ -1453,11 +1457,11 @@ impl RecommenderEngine {
         let (idxs, base_scores): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
 
         if idxs.is_empty() {
-            return Ok(AlbumRecommendationResponse {
+            return Ok(ReleaseGroupRecommendationResponse {
                 model_version: self.model_version.clone(),
                 resolved_seeds: resolved_info,
                 unresolved_seeds: unresolved,
-                albums: Vec::new(),
+                release_groups: Vec::new(),
             });
         }
 
@@ -1506,7 +1510,7 @@ impl RecommenderEngine {
             }
         }
 
-        let collect = |strict: bool| -> Vec<AlbumItem> {
+        let collect = |strict: bool| -> Vec<ReleaseGroupItem> {
             let mut pre_pos: Vec<usize> = Vec::new();
             for (pos_j, &raw_idx) in idxs.iter().enumerate() {
                 let aid = self.album_ids.get_id(raw_idx);
@@ -1664,13 +1668,13 @@ impl RecommenderEngine {
                 } else {
                     am.title.clone()
                 };
-                out.push(AlbumItem {
-                    album_id: aid.clone(),
+                out.push(ReleaseGroupItem {
+                    release_group_mbid: aid.clone(),
                     upc: am.upc.clone(),
                     title: display_title,
                     artist: am.artist.clone(),
-                    artist_ids: am.artist_ids.clone(),
-                    album_type: am.album_type.clone(),
+                    artist_mbids: am.artist_ids.clone(),
+                    primary_type: am.album_type.clone(),
                     total_tracks: am.total_tracks,
                     release_year: am.release_year,
                     label: am.label.clone(),
@@ -1681,36 +1685,39 @@ impl RecommenderEngine {
             out
         };
 
-        let mut albums = collect(true);
-        if albums.len() < opts.limit {
+        let mut release_groups = collect(true);
+        if release_groups.len() < opts.limit {
             let relaxed = collect(false);
-            let have: HashSet<String> = albums.iter().map(|a| a.album_id.clone()).collect();
+            let have: HashSet<String> = release_groups
+                .iter()
+                .map(|a| a.release_group_mbid.clone())
+                .collect();
             for item in relaxed {
-                if albums.len() >= opts.limit {
+                if release_groups.len() >= opts.limit {
                     break;
                 }
-                if !have.contains(&item.album_id) {
-                    albums.push(item);
+                if !have.contains(&item.release_group_mbid) {
+                    release_groups.push(item);
                 }
             }
         }
 
-        Ok(AlbumRecommendationResponse {
+        Ok(ReleaseGroupRecommendationResponse {
             model_version: self.model_version.clone(),
             resolved_seeds: resolved_info,
             unresolved_seeds: unresolved,
-            albums,
+            release_groups,
         })
     }
 
     pub fn recommend_artists(
         &self,
         seeds: &[SeedSpec],
-        cold_tracks: &[ColdTrackSeed],
+        cold_recordings: &[ColdRecordingSeed],
         opts: &ArtistRecommendOptions,
     ) -> Result<ArtistRecommendationResponse> {
         let (query_opt, pos, neg, resolved_info, unresolved) =
-            self.resolve_all_seeds(seeds, cold_tracks);
+            self.resolve_all_seeds(seeds, cold_recordings);
         let Some(query) = query_opt else {
             return Ok(ArtistRecommendationResponse {
                 model_version: self.model_version.clone(),
@@ -1728,7 +1735,7 @@ impl RecommenderEngine {
         let mut seed_genre_tokens: HashSet<String> = HashSet::new();
         let mut seed_musicology: HashMap<String, f64> = HashMap::new();
 
-        for ex in &opts.exclude_artist_ids {
+        for ex in &opts.exclude_artist_mbids {
             excluded.insert(ex.clone());
             if let Some(c) = self.resolve_artist_id(ex) {
                 excluded.insert(c);
@@ -1755,15 +1762,15 @@ impl RecommenderEngine {
             let is_pos = rs.weight > 0.0;
             if let Some(ref rid) = rs.resolved_entity_id {
                 let target_aid = match rs.seed_type {
-                    SeedType::Artist | SeedType::ColdTrack => {
+                    SeedType::Artist | SeedType::ColdRecording => {
                         excluded.insert(rid.clone());
                         Some(rid.clone())
                     }
-                    SeedType::Album => self
+                    SeedType::ReleaseGroup => self
                         .metadata
                         .get_album(rid)
                         .and_then(|a| a.artist_ids.first().cloned()),
-                    SeedType::Track => self
+                    SeedType::Recording => self
                         .metadata
                         .get_track(rid)
                         .and_then(|t| t.artist_ids.first().cloned()),
@@ -1973,7 +1980,7 @@ impl RecommenderEngine {
                 seen_names.insert(nk);
                 accepted_ids.push(aid.clone());
                 out.push(ArtistItem {
-                    artist_id: aid.clone(),
+                    artist_mbid: aid.clone(),
                     name: am.name.clone(),
                     genres: am.genres.clone(),
                     followers: am.followers_total,
@@ -1986,12 +1993,12 @@ impl RecommenderEngine {
         let mut artists = collect(true);
         if artists.len() < opts.limit {
             let relaxed = collect(false);
-            let have: HashSet<String> = artists.iter().map(|a| a.artist_id.clone()).collect();
+            let have: HashSet<String> = artists.iter().map(|a| a.artist_mbid.clone()).collect();
             for item in relaxed {
                 if artists.len() >= opts.limit {
                     break;
                 }
-                if !have.contains(&item.artist_id) {
+                if !have.contains(&item.artist_mbid) {
                     artists.push(item);
                 }
             }
