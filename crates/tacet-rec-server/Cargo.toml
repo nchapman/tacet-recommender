@@ -9,6 +9,8 @@ description = "Stateless HTTP recommendation server for Tacet v8.2 bundles"
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+mime_guess = "2"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

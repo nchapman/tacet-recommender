@@ -1,12 +1,14 @@
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Query, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use clap::Parser;
+use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -38,6 +40,52 @@ struct Args {
     /// Minimize RAM usage (ephemeral ONNX+tokenizer, smaller caches, no SQLite mmap)
     #[arg(long, env = "TACET_LOW_MEMORY", default_value_t = false)]
     low_memory: bool,
+
+    /// Serve the embedded web demo & API playground UI at /
+    #[arg(long, env = "TACET_UI", default_value_t = false)]
+    ui: bool,
+}
+
+#[derive(Embed)]
+#[folder = "$TACET_WEB_DIST"]
+struct WebAssets;
+
+async fn serve_ui(uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let req_path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+
+    let (asset, served_path) = match WebAssets::get(req_path) {
+        Some(f) => (Some(f), req_path),
+        None => {
+            // SPA fallback for client routes (never swallow /v1/* 404s)
+            if raw_path.starts_with("v1/") {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            (WebAssets::get("index.html"), "index.html")
+        }
+    };
+
+    let Some(file) = asset else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mime = mime_guess::from_path(served_path).first_or_octet_stream();
+    let cache_ctrl = if served_path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CACHE_CONTROL, cache_ctrl)
+        .body(Body::from(file.data.into_owned()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Clone)]
@@ -94,8 +142,8 @@ async fn timing_and_auth_mw(
     next: Next,
 ) -> Result<Response, ApiError> {
     let path = req.uri().path();
-    let is_probe = path == "/health" || path == "/ready";
-    if !is_probe
+    let is_api = path.starts_with("/v1/");
+    if is_api
         && let Some(ref expected) = state.api_key
     {
         let provided = req
@@ -574,8 +622,8 @@ async fn recommend_next(
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
-fn build_router(state: AppState) -> Router {
-    Router::new()
+fn build_router(state: AppState, enable_ui: bool) -> Router {
+    let router = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/genres", get(list_genres))
@@ -589,7 +637,15 @@ fn build_router(state: AppState) -> Router {
             post(recommend_release_groups),
         )
         .route("/v1/recommend/artists", post(recommend_artists))
-        .route("/v1/recommend/next", post(recommend_next))
+        .route("/v1/recommend/next", post(recommend_next));
+
+    let router = if enable_ui {
+        router.fallback(serve_ui)
+    } else {
+        router
+    };
+
+    router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             timing_and_auth_mw,
@@ -640,9 +696,13 @@ async fn main() -> anyhow::Result<()> {
         engine,
         api_key: args.api_key.map(Arc::new),
     };
-    let app = build_router(state);
+    let app = build_router(state, args.ui);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    tracing::info!("Listening on http://{}", args.bind);
+    if args.ui {
+        tracing::info!("Listening on http://{} (embedded UI enabled at /)", args.bind);
+    } else {
+        tracing::info!("Listening on http://{}", args.bind);
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
