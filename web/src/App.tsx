@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   apiRequest,
+  searchCatalog,
   type ApiTrace,
   type ArtistItem,
   type ArtistRecResponse,
@@ -27,6 +28,11 @@ import {
   type ResolvedSeedInfo,
   type ResolveResponse,
   type ResolveResultItem,
+  type SearchArtistItem,
+  type SearchEntityType,
+  type SearchItem,
+  type SearchRecordingItem,
+  type SearchReleaseGroupItem,
   type SeedKind,
   type UiSeed,
   type UnresolvedSeed,
@@ -62,25 +68,73 @@ const SEED_KIND_META: Record<
   },
   artist: {
     label: "Artist",
-    placeholder: "Artist name or MBID (e.g. Fishmans, 青葉市子, Radiohead)…",
+    placeholder: "Search artist name or paste MBID (e.g. Fishmans, Slowdive)…",
     badge: "bg-emerald-500/15 text-emerald-200 border-emerald-400/25",
   },
   genre: {
     label: "Genre",
-    placeholder: "Genre tag (e.g. shoegaze, city pop, ambient)…",
+    placeholder: "Search genre tag (e.g. shoegaze, city pop, ambient)…",
     badge: "bg-violet-500/15 text-violet-200 border-violet-400/25",
   },
   recording: {
     label: "Recording",
-    placeholder: "Recording MBID or ISRC (e.g. GB5EM1701748)…",
+    placeholder: "Search recording title or paste MBID / ISRC…",
     badge: "bg-amber-500/15 text-amber-200 border-amber-400/25",
   },
   release_group: {
     label: "Release Group",
-    placeholder: "Release Group MBID or UPC (e.g. 634904078164)…",
+    placeholder: "Search album title or paste MBID / UPC…",
     badge: "bg-teal-500/15 text-teal-200 border-teal-400/25",
   },
 };
+
+interface DraftSuggestion {
+  key: string;
+  value: string;
+  label: string;
+  title: string;
+  subtitle?: string;
+  meta?: string;
+}
+
+function isCatalogSearchKind(kind: SeedKind): kind is SearchEntityType {
+  return kind === "artist" || kind === "release_group" || kind === "recording";
+}
+
+function toCatalogSuggestion(kind: SearchEntityType, item: SearchItem): DraftSuggestion {
+  if (kind === "artist") {
+    const a = item as SearchArtistItem;
+    return {
+      key: a.artist_mbid,
+      value: a.artist_mbid,
+      label: a.name,
+      title: a.name,
+      subtitle: a.genres.length > 0 ? a.genres.slice(0, 3).join(" · ") : undefined,
+    };
+  }
+  if (kind === "release_group") {
+    const rg = item as SearchReleaseGroupItem;
+    const subParts = [rg.artist, rg.release_year ? String(rg.release_year) : null].filter(Boolean);
+    return {
+      key: rg.release_group_mbid,
+      value: rg.release_group_mbid,
+      label: rg.artist ? `${rg.title} — ${rg.artist}` : rg.title,
+      title: rg.title,
+      subtitle: subParts.length > 0 ? subParts.join(" · ") : undefined,
+      meta: rg.primary_type ?? undefined,
+    };
+  }
+  const rec = item as SearchRecordingItem;
+  const artistStr = rec.artists.join(", ");
+  const subParts = [artistStr, rec.release_group_title].filter(Boolean);
+  return {
+    key: rec.recording_mbid,
+    value: rec.recording_mbid,
+    label: artistStr ? `${rec.title} — ${artistStr}` : rec.title,
+    title: rec.title,
+    subtitle: subParts.length > 0 ? subParts.join(" · ") : undefined,
+  };
+}
 
 let nextSeedId = 1;
 function makeSeed(kind: SeedKind, value: string, weight = 1.0, label?: string): UiSeed {
@@ -105,8 +159,10 @@ export function App() {
   const [draftKind, setDraftKind] = useState<SeedKind>("artist");
   const [draftValue, setDraftValue] = useState("");
   const [draftWeight, setDraftWeight] = useState(1.0);
-  const [genreMenuOpen, setGenreMenuOpen] = useState(false);
-  const [genreHighlight, setGenreHighlight] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuHighlight, setMenuHighlight] = useState(0);
+  const [catalogSuggestions, setCatalogSuggestions] = useState<DraftSuggestion[]>([]);
+  const [searchingCatalog, setSearchingCatalog] = useState(false);
 
   // Tuning controls
   const [showTuning, setShowTuning] = useState(false);
@@ -152,6 +208,41 @@ export function App() {
       .then(({ data }) => setGenres(data.genres ?? []))
       .catch(() => {});
   }, [apiKey]);
+
+  // Debounced catalog search for artist / release_group / recording autocomplete
+  useEffect(() => {
+    if (!isCatalogSearchKind(draftKind)) {
+      setCatalogSuggestions([]);
+      setSearchingCatalog(false);
+      return;
+    }
+    const q = draftValue.trim();
+    if (q.length < 2) {
+      setCatalogSuggestions([]);
+      setSearchingCatalog(false);
+      return;
+    }
+    const controller = new AbortController();
+    setSearchingCatalog(true);
+    const timer = window.setTimeout(() => {
+      void searchCatalog(draftKind, q, { apiKey, limit: 8, signal: controller.signal })
+        .then((resp) => {
+          if (controller.signal.aborted) return;
+          setCatalogSuggestions(resp.items.map((it) => toCatalogSuggestion(draftKind, it)));
+          setMenuHighlight(0);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setCatalogSuggestions([]);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearchingCatalog(false);
+        });
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [apiKey, draftKind, draftValue]);
 
   const runRecommend = useCallback(
     async (
@@ -308,19 +399,21 @@ export function App() {
     const next = [...seeds, makeSeed(draftKind, val, draftWeight)];
     setSeeds(next);
     setDraftValue("");
-    setGenreMenuOpen(false);
+    setMenuOpen(false);
+    setCatalogSuggestions([]);
     setActivePresetId(null);
     if (mode !== "resolve") {
       void runRecommend(mode, next);
     }
   };
 
-  const handleSelectGenreSuggestion = (genre: string) => {
-    const next = [...seeds, makeSeed("genre", genre, draftWeight, genre)];
+  const handleSelectSuggestion = (s: DraftSuggestion) => {
+    const next = [...seeds, makeSeed(draftKind, s.value, draftWeight, s.label)];
     setSeeds(next);
     setDraftValue("");
-    setGenreMenuOpen(false);
-    setGenreHighlight(0);
+    setMenuOpen(false);
+    setMenuHighlight(0);
+    setCatalogSuggestions([]);
     setActivePresetId(null);
     if (mode !== "resolve") {
       void runRecommend(mode, next);
@@ -495,20 +588,37 @@ export function App() {
     }
   };
 
-  const genreSuggestions = useMemo(() => {
-    if (draftKind !== "genre") return [];
-    const q = draftValue.trim().toLowerCase();
-    if (!q) return genres.slice(0, 12);
-    const prefix: GenreCount[] = [];
-    const contains: GenreCount[] = [];
-    for (const g of genres) {
-      const name = g.genre.toLowerCase();
-      if (name.startsWith(q)) prefix.push(g);
-      else if (name.includes(q)) contains.push(g);
-      if (prefix.length >= 12) break;
+  const activeSuggestions = useMemo<DraftSuggestion[]>(() => {
+    if (draftKind === "genre") {
+      const q = draftValue.trim().toLowerCase();
+      const matched = !q
+        ? genres.slice(0, 12)
+        : (() => {
+            const prefix: GenreCount[] = [];
+            const contains: GenreCount[] = [];
+            for (const g of genres) {
+              const name = g.genre.toLowerCase();
+              if (name.startsWith(q)) prefix.push(g);
+              else if (name.includes(q)) contains.push(g);
+              if (prefix.length >= 12) break;
+            }
+            return [...prefix, ...contains].slice(0, 12);
+          })();
+      return matched.map((g) => ({
+        key: g.genre,
+        value: g.genre,
+        label: g.genre,
+        title: g.genre,
+        meta: formatCount(g.recording_count),
+      }));
     }
-    return [...prefix, ...contains].slice(0, 12);
-  }, [draftKind, draftValue, genres]);
+    if (isCatalogSearchKind(draftKind)) {
+      return catalogSuggestions;
+    }
+    return [];
+  }, [catalogSuggestions, draftKind, draftValue, genres]);
+
+  const supportsAutocomplete = draftKind !== "mood";
 
   const hasPositiveSeed = useMemo(() => seeds.some((s) => s.weight > 0), [seeds]);
   const activePreset = useMemo(
@@ -748,8 +858,9 @@ export function App() {
                     value={draftKind}
                     onValueChange={(v) => {
                       setDraftKind(v as SeedKind);
-                      setGenreMenuOpen(false);
-                      setGenreHighlight(0);
+                      setMenuOpen(false);
+                      setMenuHighlight(0);
+                      setCatalogSuggestions([]);
                     }}
                   >
                     <SelectTrigger className="w-full sm:w-[195px]">
@@ -759,8 +870,8 @@ export function App() {
                       <SelectItem value="mood">Mood / Vibe</SelectItem>
                       <SelectItem value="artist">Artist</SelectItem>
                       <SelectItem value="genre">Genre</SelectItem>
-                      <SelectItem value="recording">Recording (MBID / ISRC)</SelectItem>
-                      <SelectItem value="release_group">Release Group (MBID / UPC)</SelectItem>
+                      <SelectItem value="recording">Recording</SelectItem>
+                      <SelectItem value="release_group">Release Group</SelectItem>
                     </SelectContent>
                   </Select>
 
@@ -770,65 +881,79 @@ export function App() {
                       autoComplete="off"
                       value={draftValue}
                       onFocus={() => {
-                        if (draftKind === "genre") setGenreMenuOpen(true);
+                        if (supportsAutocomplete) setMenuOpen(true);
                       }}
                       onBlur={() => {
-                        window.setTimeout(() => setGenreMenuOpen(false), 120);
+                        window.setTimeout(() => setMenuOpen(false), 120);
                       }}
                       onChange={(e) => {
                         setDraftValue(e.target.value);
-                        setGenreHighlight(0);
-                        if (draftKind === "genre") setGenreMenuOpen(true);
+                        setMenuHighlight(0);
+                        if (supportsAutocomplete) setMenuOpen(true);
                       }}
                       onKeyDown={(e) => {
-                        if (draftKind !== "genre" || !genreMenuOpen || genreSuggestions.length === 0) {
+                        if (!supportsAutocomplete || !menuOpen || activeSuggestions.length === 0) {
                           return;
                         }
                         if (e.key === "ArrowDown") {
                           e.preventDefault();
-                          setGenreHighlight((i) => (i + 1) % genreSuggestions.length);
+                          setMenuHighlight((i) => (i + 1) % activeSuggestions.length);
                         } else if (e.key === "ArrowUp") {
                           e.preventDefault();
-                          setGenreHighlight(
-                            (i) => (i - 1 + genreSuggestions.length) % genreSuggestions.length,
+                          setMenuHighlight(
+                            (i) => (i - 1 + activeSuggestions.length) % activeSuggestions.length,
                           );
                         } else if (e.key === "Escape") {
-                          setGenreMenuOpen(false);
-                        } else if (e.key === "Enter" && genreSuggestions[genreHighlight]) {
+                          setMenuOpen(false);
+                        } else if (e.key === "Enter" && activeSuggestions[menuHighlight]) {
                           e.preventDefault();
-                          handleSelectGenreSuggestion(genreSuggestions[genreHighlight].genre);
+                          handleSelectSuggestion(activeSuggestions[menuHighlight]);
                         }
                       }}
                       placeholder={SEED_KIND_META[draftKind].placeholder}
-                      aria-expanded={draftKind === "genre" && genreMenuOpen && genreSuggestions.length > 0}
-                      aria-autocomplete={draftKind === "genre" ? "list" : "none"}
-                      className="h-10 w-full rounded-lg border border-white/[0.1] bg-black/35 px-3.5 text-sm text-white placeholder:text-white/35 focus:border-white/30 focus:outline-none"
+                      aria-expanded={supportsAutocomplete && menuOpen && activeSuggestions.length > 0}
+                      aria-autocomplete={supportsAutocomplete ? "list" : "none"}
+                      className="h-10 w-full rounded-lg border border-white/[0.1] bg-black/35 px-3.5 pr-9 text-sm text-white placeholder:text-white/35 focus:border-white/30 focus:outline-none"
                     />
-                    {draftKind === "genre" && genreMenuOpen && genreSuggestions.length > 0 && (
+                    {searchingCatalog && (
+                      <Loader2 className="pointer-events-none absolute top-1/2 right-3 h-3.5 w-3.5 -translate-y-1/2 animate-spin text-white/40" />
+                    )}
+                    {supportsAutocomplete && menuOpen && activeSuggestions.length > 0 && (
                       <ul
                         role="listbox"
-                        aria-label="Genre suggestions"
-                        className="absolute right-0 left-0 z-40 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-white/[0.1] bg-[#141418]/95 p-1 shadow-2xl backdrop-blur-2xl"
+                        aria-label={`${SEED_KIND_META[draftKind].label} suggestions`}
+                        className="absolute right-0 left-0 z-40 mt-1.5 max-h-72 overflow-y-auto rounded-xl border border-white/[0.1] bg-[#141418]/95 p-1 shadow-2xl backdrop-blur-2xl"
                       >
-                        {genreSuggestions.map((g, idx) => (
-                          <li key={g.genre} role="option" aria-selected={idx === genreHighlight}>
+                        {activeSuggestions.map((item, idx) => (
+                          <li key={item.key} role="option" aria-selected={idx === menuHighlight}>
                             <button
                               type="button"
                               onMouseDown={(e) => {
                                 e.preventDefault();
-                                handleSelectGenreSuggestion(g.genre);
+                                handleSelectSuggestion(item);
                               }}
-                              onMouseEnter={() => setGenreHighlight(idx)}
-                              className={`flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs transition-colors ${
-                                idx === genreHighlight
+                              onMouseEnter={() => setMenuHighlight(idx)}
+                              className={`flex w-full items-center justify-between gap-3 rounded-lg px-3 py-1.5 text-left transition-colors ${
+                                idx === menuHighlight
                                   ? "bg-white/[0.09] text-white"
                                   : "text-white/80 hover:bg-white/[0.06] hover:text-white"
                               }`}
                             >
-                              <span className="truncate">{g.genre}</span>
-                              <span className="ml-3 shrink-0 font-mono text-[10.5px] text-white/40 tabular-nums">
-                                {formatCount(g.recording_count)}
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-xs font-medium text-white/95">
+                                  {item.title}
+                                </span>
+                                {item.subtitle && (
+                                  <span className="block truncate text-[11px] text-white/45">
+                                    {item.subtitle}
+                                  </span>
+                                )}
                               </span>
+                              {item.meta && (
+                                <span className="shrink-0 font-mono text-[10.5px] text-white/40 tabular-nums">
+                                  {item.meta}
+                                </span>
+                              )}
                             </button>
                           </li>
                         ))}

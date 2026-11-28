@@ -376,6 +376,49 @@ impl Default for ArtistRecommendOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchEntityType {
+    Artist,
+    ReleaseGroup,
+    Recording,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SearchItem {
+    Artist {
+        artist_mbid: String,
+        name: String,
+        genres: Vec<String>,
+        popularity: i64,
+    },
+    ReleaseGroup {
+        release_group_mbid: String,
+        title: String,
+        artist: String,
+        release_year: Option<i32>,
+        primary_type: Option<String>,
+        popularity: i64,
+    },
+    Recording {
+        recording_mbid: String,
+        title: String,
+        artists: Vec<String>,
+        release_group_title: String,
+        popularity: i64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResponse {
+    #[serde(rename = "type")]
+    pub entity_type: SearchEntityType,
+    pub query: String,
+    pub indexing: bool,
+    pub items: Vec<SearchItem>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

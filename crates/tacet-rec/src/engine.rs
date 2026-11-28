@@ -11,18 +11,22 @@ use crate::hygiene::{
 use crate::ids::EntityIdTable;
 use crate::math::{dot_f32, l2_normalize_inplace};
 use crate::npy::MmapNpy;
+use crate::search::SearchIndex;
 use crate::sqlite::MetadataStore;
 use crate::types::{
     ArtistItem, ArtistRecommendOptions, ArtistRecommendationResponse, ArtistRef, BundleStats,
     ColdRecordingSeed, GenreCount, RecordingItem, RecordingRecommendOptions,
     RecordingRecommendationResponse, ReleaseGroupItem, ReleaseGroupRecommendOptions,
     ReleaseGroupRecommendationResponse, ResolveQuery, ResolveResponse, ResolveResultItem,
-    ResolvedSeedInfo, SeedSpec, SeedType, UnresolvedSeed,
+    ResolvedSeedInfo, SearchEntityType, SearchItem, SearchResponse, SeedSpec, SeedType,
+    UnresolvedSeed,
 };
 use crate::vibe::OnnxVibeEncoder;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Deserialize)]
 struct ModelMetaFile {
@@ -51,10 +55,10 @@ pub struct RecommenderEngine {
     pub storage_format: String,
     pub dim: usize,
 
-    track_ids: EntityIdTable,
-    album_ids: EntityIdTable,
+    track_ids: Arc<EntityIdTable>,
+    album_ids: Arc<EntityIdTable>,
     album_lp_ids: Vec<String>,
-    artist_ids: EntityIdTable,
+    artist_ids: Arc<EntityIdTable>,
     genre_ids: Vec<String>,
 
     genre_to_idx: HashMap<String, usize>,
@@ -74,6 +78,8 @@ pub struct RecommenderEngine {
     genre_counts: HashMap<String, u64>,
     vibe: Option<OnnxVibeEncoder>,
     acarec: Option<OnnxAcaRecEncoder>,
+    search_index: Arc<OnceLock<SearchIndex>>,
+    search_indexing: Arc<AtomicBool>,
 }
 
 /// Options controlling memory vs throughput tradeoffs when loading a bundle.
@@ -118,9 +124,9 @@ impl RecommenderEngine {
         let genre_ids: Vec<String> =
             serde_json::from_str(&std::fs::read_to_string(model_dir.join("genre_ids.json"))?)?;
 
-        let track_ids = EntityIdTable::from_strings(track_ids_raw);
-        let album_ids = EntityIdTable::from_strings(album_ids_raw);
-        let artist_ids = EntityIdTable::from_strings(artist_ids_raw);
+        let track_ids = Arc::new(EntityIdTable::from_strings(track_ids_raw));
+        let album_ids = Arc::new(EntityIdTable::from_strings(album_ids_raw));
+        let artist_ids = Arc::new(EntityIdTable::from_strings(artist_ids_raw));
         let genre_to_idx: HashMap<String, usize> = genre_ids
             .iter()
             .enumerate()
@@ -165,6 +171,38 @@ impl RecommenderEngine {
             }
         };
 
+        let search_index = Arc::new(OnceLock::new());
+        let search_indexing = Arc::new(AtomicBool::new(!low_mem));
+        if !low_mem {
+            let db_path = metadata.db_path().to_path_buf();
+            let t_ids = Arc::clone(&track_ids);
+            let a_ids = Arc::clone(&album_ids);
+            let ar_ids = Arc::clone(&artist_ids);
+            let slot = Arc::clone(&search_index);
+            let flag = Arc::clone(&search_indexing);
+            std::thread::Builder::new()
+                .name("tacet-search-index".into())
+                .spawn(move || {
+                    match SearchIndex::build(&db_path, &t_ids, &a_ids, &ar_ids) {
+                        Ok(idx) => {
+                            let (na, nrg, nr) = idx.stats();
+                            let _ = slot.set(idx);
+                            tracing::info!(
+                                "Search index ready: {} artists, {} release groups, {} recordings",
+                                na,
+                                nrg,
+                                nr
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to build search index: {e}");
+                        }
+                    }
+                    flag.store(false, Ordering::Release);
+                })
+                .ok();
+        }
+
         Ok(Self {
             model_version: meta.model_version,
             storage_format: meta.storage_format,
@@ -188,7 +226,130 @@ impl RecommenderEngine {
             genre_counts,
             vibe,
             acarec,
+            search_index,
+            search_indexing,
         })
+    }
+
+    /// Block until the background search index finishes building (useful in tests/CLI).
+    pub fn wait_search_index(&self) {
+        while self.search_indexing.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Search artists, release groups, or recordings for autocomplete.
+    pub fn search(
+        &self,
+        entity_type: SearchEntityType,
+        query: &str,
+        limit: usize,
+    ) -> SearchResponse {
+        let lim = limit.clamp(1, 20);
+        let trimmed = query.trim();
+        let indexing = self.search_indexing.load(Ordering::Acquire);
+
+        if trimmed.len() < 2 {
+            return SearchResponse {
+                entity_type,
+                query: trimmed.to_string(),
+                indexing,
+                items: Vec::new(),
+            };
+        }
+
+        let Some(idx) = self.search_index.get() else {
+            // Instant B-tree fallback for artists while warming up or in --low-memory mode.
+            let items = if entity_type == SearchEntityType::Artist {
+                let folded = fold_ascii(trimmed);
+                let mut seen = HashSet::new();
+                let mut scored: Vec<(i64, SearchItem)> = self
+                    .metadata
+                    .search_artist_names_prefix(&folded, lim * 4)
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .filter_map(|id| {
+                        let am = self.metadata.get_artist(&id)?;
+                        let pop = am.popularity.unwrap_or(0);
+                        Some((
+                            pop,
+                            SearchItem::Artist {
+                                artist_mbid: id,
+                                name: am.name.clone(),
+                                genres: am.genres.iter().take(3).cloned().collect(),
+                                popularity: pop,
+                            },
+                        ))
+                    })
+                    .collect();
+                scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+                scored.truncate(lim);
+                scored.into_iter().map(|(_, item)| item).collect()
+            } else {
+                Vec::new()
+            };
+            return SearchResponse {
+                entity_type,
+                query: trimmed.to_string(),
+                indexing,
+                items,
+            };
+        };
+
+        let items = match entity_type {
+            SearchEntityType::Artist => idx
+                .search_artists(trimmed, lim)
+                .into_iter()
+                .filter_map(|i| {
+                    let id = self.artist_ids.get_id(i as usize);
+                    let am = self.metadata.get_artist(&id)?;
+                    Some(SearchItem::Artist {
+                        artist_mbid: id,
+                        name: am.name.clone(),
+                        genres: am.genres.iter().take(3).cloned().collect(),
+                        popularity: am.popularity.unwrap_or(0),
+                    })
+                })
+                .collect(),
+            SearchEntityType::ReleaseGroup => idx
+                .search_release_groups(trimmed, lim)
+                .into_iter()
+                .filter_map(|i| {
+                    let id = self.album_ids.get_id(i as usize);
+                    let am = self.metadata.get_album(&id)?;
+                    Some(SearchItem::ReleaseGroup {
+                        release_group_mbid: id,
+                        title: clean_album_display_title(&am.title),
+                        artist: am.artist.clone(),
+                        release_year: am.release_year,
+                        primary_type: am.album_type.clone(),
+                        popularity: am.popularity.unwrap_or(0),
+                    })
+                })
+                .collect(),
+            SearchEntityType::Recording => idx
+                .search_recordings(trimmed, lim)
+                .into_iter()
+                .filter_map(|i| {
+                    let id = self.track_ids.get_id(i as usize);
+                    let tm = self.metadata.get_track(&id)?;
+                    Some(SearchItem::Recording {
+                        recording_mbid: id,
+                        title: tm.title.clone(),
+                        artists: tm.artist_names.clone(),
+                        release_group_title: tm.album_title.clone(),
+                        popularity: tm.popularity,
+                    })
+                })
+                .collect(),
+        };
+
+        SearchResponse {
+            entity_type,
+            query: trimmed.to_string(),
+            indexing: false,
+            items,
+        }
     }
 
     pub fn stats(&self) -> BundleStats {

@@ -100,6 +100,37 @@ impl MetadataStore {
         })
     }
 
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Fast B-tree prefix scan on `artist_names` (used while the in-memory search index warms up
+    /// or in `--low-memory` mode).
+    pub fn search_artist_names_prefix(&self, folded_prefix: &str, limit: usize) -> Vec<String> {
+        if folded_prefix.len() < 2 || limit == 0 {
+            return Vec::new();
+        }
+        let mut upper = folded_prefix.to_string();
+        if let Some(last) = upper.pop() {
+            let next_ch = char::from_u32((last as u32) + 1).unwrap_or('\u{10FFFF}');
+            upper.push(next_ch);
+        } else {
+            return Vec::new();
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT artist_id FROM artist_names WHERE name_key >= ?1 AND name_key < ?2 LIMIT ?3",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![folded_prefix, upper, limit as i64])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(r.get::<_, String>(0)?);
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
+    }
+
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let path = &self.db_path;
         let low_mem = self.low_memory;

@@ -336,6 +336,24 @@ struct ResolveBody {
     queries: Vec<ResolveQuery>,
 }
 
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(rename = "type", default = "default_search_type")]
+    entity_type: String,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+fn default_search_type() -> String {
+    "artist".to_string()
+}
+
+fn default_search_limit() -> usize {
+    8
+}
+
 fn default_limit_20() -> usize {
     20
 }
@@ -432,6 +450,33 @@ async fn list_genres(State(state): State<AppState>) -> Json<serde_json::Value> {
         "model_version": state.engine.model_version,
         "genres": state.engine.list_genres(),
     }))
+}
+
+async fn search_catalog(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let entity_type = match q.entity_type.as_str() {
+        "artist" => tacet_rec::SearchEntityType::Artist,
+        "release_group" => tacet_rec::SearchEntityType::ReleaseGroup,
+        "recording" => tacet_rec::SearchEntityType::Recording,
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "invalid_search_type",
+                format!(
+                    "Unsupported search type '{other}'; expected artist, release_group, or recording"
+                ),
+            ));
+        }
+    };
+    let eng = state.engine.clone();
+    let query = q.q;
+    let limit = q.limit.clamp(1, 20);
+    let resp = tokio::task::spawn_blocking(move || eng.search(entity_type, &query, limit))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))?;
+    Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
 async fn resolve(
@@ -627,6 +672,7 @@ fn build_router(state: AppState, enable_ui: bool) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/genres", get(list_genres))
+        .route("/v1/search", get(search_catalog))
         .route("/v1/resolve", post(resolve))
         .route("/v1/similar/recordings", get(similar_recordings))
         .route("/v1/similar/release-groups", get(similar_release_groups))
@@ -1120,6 +1166,7 @@ mod tests {
     async fn http_endpoints_auth_ui_and_validation() {
         let bundle_dir = build_synthetic_bundle("http_all");
         let engine = Arc::new(RecommenderEngine::load(&bundle_dir).unwrap());
+        engine.wait_search_index();
 
         // 1) Auth-enabled router WITH --ui
         let app = build_router(
@@ -1172,6 +1219,50 @@ mod tests {
             .unwrap();
         let bearer_resp = app.clone().oneshot(bearer_req).await.unwrap();
         assert_eq!(bearer_resp.status(), StatusCode::OK);
+
+        // GET /v1/search (artist, release_group, recording, invalid type -> 400)
+        let (st, _, s_art) = send_json(
+            &app,
+            Method::GET,
+            "/v1/search?type=artist&q=slow&limit=5",
+            None,
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(s_art["items"][0]["artist_mbid"], ART_2);
+
+        let (st, _, s_rg) = send_json(
+            &app,
+            Method::GET,
+            "/v1/search?type=release_group&q=loveless&limit=5",
+            None,
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(s_rg["items"][0]["release_group_mbid"], RG_1);
+
+        let (st, _, s_rec) = send_json(
+            &app,
+            Method::GET,
+            "/v1/search?type=recording&q=when%20you%20sleep&limit=5",
+            None,
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(s_rec["items"][0]["recording_mbid"], REC_1);
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::GET,
+            "/v1/search?type=bogus&q=slow",
+            None,
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // POST /v1/resolve (ISRC, UPC, artist name, genre, missing)
         let (st, _, res_json) = send_json(

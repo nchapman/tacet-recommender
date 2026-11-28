@@ -121,6 +121,66 @@ export interface ResolveResponse {
   results: ResolveResultItem[];
 }
 
+export type SearchEntityType = "artist" | "release_group" | "recording";
+
+export interface SearchArtistItem {
+  artist_mbid: string;
+  name: string;
+  genres: string[];
+  popularity: number;
+}
+
+export interface SearchReleaseGroupItem {
+  release_group_mbid: string;
+  title: string;
+  artist: string;
+  release_year: number | null;
+  primary_type: string | null;
+  popularity: number;
+}
+
+export interface SearchRecordingItem {
+  recording_mbid: string;
+  title: string;
+  artists: string[];
+  release_group_title: string;
+  popularity: number;
+}
+
+export type SearchItem = SearchArtistItem | SearchReleaseGroupItem | SearchRecordingItem;
+
+export interface SearchResponse {
+  type: SearchEntityType;
+  query: string;
+  indexing: boolean;
+  items: SearchItem[];
+}
+
+export async function searchCatalog(
+  entityType: SearchEntityType,
+  query: string,
+  opts?: { apiKey?: string; limit?: number; signal?: AbortSignal },
+): Promise<SearchResponse> {
+  const headers: Record<string, string> = {};
+  if (opts?.apiKey?.trim()) {
+    headers["x-api-key"] = opts.apiKey.trim();
+  }
+  const params = new URLSearchParams({
+    type: entityType,
+    q: query,
+    limit: String(opts?.limit ?? 8),
+  });
+  const res = await fetch(`/v1/search?${params.toString()}`, {
+    method: "GET",
+    headers,
+    signal: opts?.signal,
+  });
+  if (!res.ok) {
+    return { type: entityType, query, indexing: false, items: [] };
+  }
+  return (await res.json()) as SearchResponse;
+}
+
 export interface ApiTrace {
   method: "GET" | "POST";
   path: string;
