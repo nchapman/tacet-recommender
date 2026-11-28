@@ -70,7 +70,8 @@ thread_local! {
 /// Thread-safe, read-only SQLite metadata store with bounded LRU caches.
 pub struct MetadataStore {
     db_path: PathBuf,
-    low_memory: bool,
+    mmap_bytes: u64,
+    compact_caches: bool,
     track_cache: Cache<String, Option<Arc<TrackMeta>>>,
     album_cache: Cache<String, Option<Arc<AlbumMeta>>>,
     artist_cache: Cache<String, Option<Arc<ArtistMeta>>>,
@@ -82,18 +83,26 @@ impl MetadataStore {
     }
 
     pub fn open_with_options(db_path: &Path, low_memory: bool) -> Result<Self> {
-        let canonical = db_path.canonicalize().unwrap_or_else(|_| db_path.to_path_buf());
+        let mmap_bytes = if low_memory { 0 } else { 256 * 1024 * 1024 };
+        Self::open_with_config(db_path, mmap_bytes, low_memory)
+    }
+
+    pub fn open_with_config(db_path: &Path, mmap_bytes: u64, compact_caches: bool) -> Result<Self> {
+        let canonical = db_path
+            .canonicalize()
+            .unwrap_or_else(|_| db_path.to_path_buf());
         // Verify we can open and query the database immediately.
-        let conn = open_readonly(&canonical, low_memory)?;
+        let conn = open_readonly(&canonical, mmap_bytes, compact_caches)?;
         let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
-        let (trk_cap, alb_cap, art_cap) = if low_memory {
+        let (trk_cap, alb_cap, art_cap) = if compact_caches {
             (512, 256, 256)
         } else {
             (16_384, 16_384, 16_384)
         };
         Ok(Self {
             db_path: canonical,
-            low_memory,
+            mmap_bytes,
+            compact_caches,
             track_cache: Cache::new(trk_cap),
             album_cache: Cache::new(alb_cap),
             artist_cache: Cache::new(art_cap),
@@ -133,11 +142,12 @@ impl MetadataStore {
 
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let path = &self.db_path;
-        let low_mem = self.low_memory;
+        let mmap_bytes = self.mmap_bytes;
+        let compact = self.compact_caches;
         let res = TL_CONNS.with(|cell| {
             let mut map = cell.borrow_mut();
             if !map.contains_key(path) {
-                let conn = open_readonly(path, low_mem)?;
+                let conn = open_readonly(path, mmap_bytes, compact)?;
                 map.insert(path.clone(), conn);
             }
             let conn = map.get(path).expect("inserted");
@@ -188,7 +198,8 @@ impl MetadataStore {
             })
             .ok()
             .flatten();
-        self.track_cache.insert(track_id.to_string(), fetched.clone());
+        self.track_cache
+            .insert(track_id.to_string(), fetched.clone());
         fetched
     }
 
@@ -209,7 +220,8 @@ impl MetadataStore {
             })
             .ok()
             .flatten();
-        self.album_cache.insert(album_id.to_string(), fetched.clone());
+        self.album_cache
+            .insert(album_id.to_string(), fetched.clone());
         fetched
     }
 
@@ -230,7 +242,8 @@ impl MetadataStore {
             })
             .ok()
             .flatten();
-        self.artist_cache.insert(artist_id.to_string(), fetched.clone());
+        self.artist_cache
+            .insert(artist_id.to_string(), fetched.clone());
         fetched
     }
 
@@ -278,7 +291,9 @@ impl MetadataStore {
     pub fn get_genre_counts(&self) -> HashMap<String, u64> {
         self.with_conn(|conn| {
             let raw: Option<String> = conn
-                .query_row("SELECT v FROM kv WHERE k = 'genre_counts'", [], |r| r.get(0))
+                .query_row("SELECT v FROM kv WHERE k = 'genre_counts'", [], |r| {
+                    r.get(0)
+                })
                 .optional()?;
             Ok(raw
                 .and_then(|s| serde_json::from_str::<HashMap<String, u64>>(&s).ok())
@@ -288,19 +303,18 @@ impl MetadataStore {
     }
 }
 
-fn open_readonly(path: &Path, low_memory: bool) -> rusqlite::Result<Connection> {
+fn open_readonly(
+    path: &Path,
+    mmap_bytes: u64,
+    compact_caches: bool,
+) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    if low_memory {
-        conn.execute_batch(
-            "PRAGMA query_only = ON; PRAGMA mmap_size = 0; PRAGMA cache_size = -1024;",
-        )?;
-    } else {
-        conn.execute_batch(
-            "PRAGMA query_only = ON; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -32768;",
-        )?;
-    }
+    let cache_kb: i64 = if compact_caches { -1024 } else { -32768 };
+    conn.execute_batch(&format!(
+        "PRAGMA query_only = ON; PRAGMA mmap_size = {mmap_bytes}; PRAGMA cache_size = {cache_kb};"
+    ))?;
     Ok(conn)
 }

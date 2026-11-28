@@ -95,9 +95,8 @@ static WORSHIP_GENRE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static RELIGIOUS_MOOD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:worship|christian|gospel|church|praise|hymn|spiritual|sacred|devotional|jesus|god|bible)\b").unwrap()
 });
-static DECADE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:(?:19|20)?([5-9]0|00|10|20))'?s\b").unwrap()
-});
+static DECADE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:(?:19|20)?([5-9]0|00|10|20))'?s\b").unwrap());
 
 pub fn is_live_variant(title: &str) -> bool {
     LIVE_VARIANT_RE.is_match(title)
@@ -131,7 +130,13 @@ pub fn normalize_title_stem(title: &str) -> (String, bool) {
     let cleaned: String = s2
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     (collapsed, had_edition)
@@ -165,10 +170,7 @@ pub fn parse_mood_decade_range(mood_texts: &[String]) -> Option<(i32, i32)> {
     if lo <= hi { Some((lo, hi)) } else { None }
 }
 
-pub fn musicology_overlap(
-    seed: &HashMap<String, f64>,
-    cand: Option<&HashMap<String, f64>>,
-) -> f32 {
+pub fn musicology_overlap(seed: &HashMap<String, f64>, cand: Option<&HashMap<String, f64>>) -> f32 {
     if seed.is_empty() {
         return 0.0;
     }
@@ -243,7 +245,10 @@ mod tests {
         assert!(!is_placeholder_name("Ichiko Aoba"));
 
         assert!(has_worship_genres(&["contemporary worship".into()]));
-        assert!(!has_worship_genres(&["shoegaze".into(), "dream pop".into()]));
+        assert!(!has_worship_genres(&[
+            "shoegaze".into(),
+            "dream pop".into()
+        ]));
 
         assert!(is_religious_mood(&["sunday church gospel".into()]));
         assert!(!is_religious_mood(&["rainy tokyo jazz cafe".into()]));

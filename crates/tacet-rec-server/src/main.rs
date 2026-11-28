@@ -23,7 +23,10 @@ use tacet_rec::{
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 
 #[derive(Parser, Debug)]
-#[command(name = "tacet-rec-server", about = "Stateless Tacet v8.2 recommendation server")]
+#[command(
+    name = "tacet-rec-server",
+    about = "Stateless Tacet v8.2 recommendation server"
+)]
 struct Args {
     /// Path to compact v8.2 bundle root or model/ directory
     #[arg(long, env = "TACET_REC_BUNDLE")]
@@ -143,9 +146,7 @@ async fn timing_and_auth_mw(
 ) -> Result<Response, ApiError> {
     let path = req.uri().path();
     let is_api = path.starts_with("/v1/");
-    if is_api
-        && let Some(ref expected) = state.api_key
-    {
+    if is_api && let Some(ref expected) = state.api_key {
         let provided = req
             .headers()
             .get("x-api-key")
@@ -502,7 +503,13 @@ async fn search_catalog(
     let limit = q.limit.clamp(1, 20);
     let resp = tokio::task::spawn_blocking(move || eng.search(entity_type, &query, limit))
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))?;
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })?;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -537,7 +544,13 @@ async fn similar_recordings(
     let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || eng.similar_recordings(&q.id, &opts))
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -555,7 +568,13 @@ async fn similar_release_groups(
     let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || eng.similar_release_groups(&q.id, &opts))
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -572,7 +591,13 @@ async fn similar_artists(
     let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || eng.similar_artists(&q.id, &opts))
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -603,7 +628,13 @@ async fn recommend_recordings(
     let cold = body.cold_recordings;
     let resp = tokio::task::spawn_blocking(move || eng.recommend_recordings(&seeds, &cold, &opts))
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -639,7 +670,11 @@ async fn recommend_release_groups(
         tokio::task::spawn_blocking(move || eng.recommend_release_groups(&seeds, &cold, &opts))
             .await
             .map_err(|e| {
-                ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string())
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "join_error",
+                    e.to_string(),
+                )
             })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
@@ -668,7 +703,13 @@ async fn recommend_artists(
     let cold = body.cold_recordings;
     let resp = tokio::task::spawn_blocking(move || eng.recommend_artists(&seeds, &cold, &opts))
         .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -690,7 +731,13 @@ async fn recommend_next(
         eng.recommend_next(&body.recent_recordings, &body.skipped_recordings, &opts)
     })
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "join_error",
+            e.to_string(),
+        )
+    })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -732,7 +779,13 @@ async fn rerank_recordings(
         eng.rerank_recordings(&body.candidates, &seeds, &body.cold_recordings, &opts)
     })
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "join_error",
+            e.to_string(),
+        )
+    })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -754,7 +807,13 @@ async fn rerank_release_groups(
         eng.rerank_release_groups(&body.candidates, &seeds, &body.cold_recordings, &opts)
     })
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "join_error",
+            e.to_string(),
+        )
+    })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -776,7 +835,13 @@ async fn rerank_artists(
         eng.rerank_artists(&body.candidates, &seeds, &body.cold_recordings, &opts)
     })
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    .map_err(|e| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "join_error",
+            e.to_string(),
+        )
+    })??;
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
@@ -838,6 +903,7 @@ async fn main() -> anyhow::Result<()> {
         &args.bundle,
         &LoadOptions {
             low_memory: args.low_memory,
+            ..Default::default()
         },
     )?);
     let stats = engine.stats();
@@ -861,7 +927,10 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(state, args.ui);
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     if args.ui {
-        tracing::info!("Listening on http://{} (embedded UI enabled at /)", args.bind);
+        tracing::info!(
+            "Listening on http://{} (embedded UI enabled at /)",
+            args.bind
+        );
     } else {
         tracing::info!("Listening on http://{}", args.bind);
     }
@@ -903,9 +972,8 @@ mod tests {
             2 => format!("({}, {})", shape[0], shape[1]),
             _ => panic!("unsupported shape"),
         };
-        let mut header = format!(
-            "{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}"
-        );
+        let mut header =
+            format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}");
         while (10 + header.len() + 1) % 64 != 0 {
             header.push(' ');
         }
@@ -962,9 +1030,8 @@ mod tests {
         for (i, row) in rows.iter().enumerate() {
             let rot = rht_forward(row, signs);
             let packed = packbits_ge_zero(&rot);
-            let b1_slice: &[b1x8] = unsafe {
-                std::slice::from_raw_parts(packed.as_ptr() as *const b1x8, packed.len())
-            };
+            let b1_slice: &[b1x8] =
+                unsafe { std::slice::from_raw_parts(packed.as_ptr() as *const b1x8, packed.len()) };
             idx.add(i as u64, b1_slice).unwrap();
         }
         idx.save(path.to_str().unwrap()).unwrap();
@@ -983,17 +1050,16 @@ mod tests {
     }
 
     fn build_synthetic_bundle(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "tacet_server_test_{}_{}",
-            tag,
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("tacet_server_test_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let model = root.join("model");
         std::fs::create_dir_all(&model).unwrap();
 
         let dim = 64usize;
-        let signs: Vec<f32> = (0..dim).map(|j| if j % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let signs: Vec<f32> = (0..dim)
+            .map(|j| if j % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
         let mut signs_bytes = Vec::with_capacity(dim * 4);
         for &s in &signs {
             signs_bytes.extend_from_slice(&s.to_le_bytes());
@@ -1219,7 +1285,13 @@ mod tests {
         }
 
         let artists = [
-            (ART_1, "My Bloody Valentine", "my bloody valentine", &["shoegaze"][..], 500_000i64),
+            (
+                ART_1,
+                "My Bloody Valentine",
+                "my bloody valentine",
+                &["shoegaze"][..],
+                500_000i64,
+            ),
             (ART_2, "Slowdive", "slowdive", &["shoegaze"][..], 450_000i64),
             (ART_3, "Ryo Fukui", "ryo fukui", &["jazz"][..], 200_000i64),
         ];
@@ -1312,8 +1384,14 @@ mod tests {
                 .unwrap_or("")
                 .contains("text/html")
         );
-        let (st, _, _) =
-            send_json(&app, Method::GET, "/v1/does-not-exist", None, Some("secret-key")).await;
+        let (st, _, _) = send_json(
+            &app,
+            Method::GET,
+            "/v1/does-not-exist",
+            None,
+            Some("secret-key"),
+        )
+        .await;
         assert_eq!(st, StatusCode::NOT_FOUND);
 
         // /v1/* enforces API key (missing or wrong -> 401; X-API-Key or Bearer -> 200)
@@ -1584,6 +1662,56 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Embedded low-level row scoring & index helpers work identically with LoadOptions::embedded
+        let emb_engine = RecommenderEngine::load_with_options(
+            &bundle_dir,
+            &LoadOptions::embedded(tacet_rec::OnnxLifecycle::IdleUnload(
+                std::time::Duration::from_secs(60),
+            )),
+        )
+        .unwrap();
+        let (_, rec1_idx) = emb_engine.resolve_track_index(REC_1).unwrap();
+        let (_, rec3_idx) = emb_engine.resolve_track_index(REC_3).unwrap();
+        let (_, rg1_idx) = emb_engine.resolve_album_index("887830015998").unwrap();
+        let (_, art1_idx) = emb_engine
+            .resolve_artist_index("My Bloody Valentine")
+            .unwrap();
+        assert!(emb_engine.resolve_genre_index("shoegaze").is_some());
+        assert_eq!(emb_engine.album_embedding(rg1_idx).len(), emb_engine.dim);
+        assert_eq!(emb_engine.artist_embedding(art1_idx).len(), emb_engine.dim);
+
+        let query = emb_engine
+            .resolve_query(
+                &[tacet_rec::SeedSpec {
+                    entity_type: tacet_rec::SeedType::Genre,
+                    value: "shoegaze".into(),
+                    weight: 1.0,
+                }],
+                &[],
+            )
+            .unwrap();
+        let row_scores = emb_engine.score_table_rows(
+            tacet_rec::EntityTable::Recording,
+            &[rec3_idx, rec1_idx],
+            &query,
+            &tacet_rec::RerankOptions::default(),
+        );
+        assert_eq!(row_scores.scores.len(), 2);
+        assert!(row_scores.scores[1] > row_scores.scores[0]);
+        assert!(row_scores.bg_std > 0.0);
+        // Out-of-bounds indices never panic
+        assert_eq!(emb_engine.album_embedding(999_999).len(), emb_engine.dim);
+        let oob = emb_engine.score_table_rows(
+            tacet_rec::EntityTable::Recording,
+            &[rec1_idx, 999_999],
+            &query,
+            &tacet_rec::RerankOptions::default(),
+        );
+        assert_eq!(oob.scores.len(), 2);
+        assert!(oob.scores[0].is_finite());
+        assert_eq!(oob.scores[1], f32::NEG_INFINITY);
+        emb_engine.evict_idle_onnx();
 
         // 2) Router with --ui disabled returns 404 on /
         let api_only = build_router(

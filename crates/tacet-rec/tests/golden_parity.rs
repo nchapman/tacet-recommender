@@ -148,12 +148,11 @@ fn golden_parity_v8_2_lite() {
         .expect("acarec")
         .expect("acarec some");
     assert_eq!(ac.1, "artist_catalog_attention");
-    for (i, (&got, &want)) in ac
-        .0
-        .iter()
-        .take(16)
-        .zip(fixture.acarec.radiohead_acoustic_first16.iter())
-        .enumerate()
+    for (i, (&got, &want)) in
+        ac.0.iter()
+            .take(16)
+            .zip(fixture.acarec.radiohead_acoustic_first16.iter())
+            .enumerate()
     {
         assert!(
             (got - want).abs() < 1e-3,
@@ -166,7 +165,10 @@ fn golden_parity_v8_2_lite() {
     let khr = &fixture.ids["khruangbin"];
     let trk0 = &fixture.ids["trk0"];
     let alb0 = &fixture.ids["alb0"];
-    assert_eq!(eng.resolve_artist_id("Fishmans").as_deref(), Some(fish.as_str()));
+    assert_eq!(
+        eng.resolve_artist_id("Fishmans").as_deref(),
+        Some(fish.as_str())
+    );
 
     let overlap = |a: &[String], b: &[String]| -> usize {
         let sa: HashSet<&str> = a.iter().map(String::as_str).collect();
@@ -205,7 +207,10 @@ fn golden_parity_v8_2_lite() {
         .map(|a| a.release_group_mbid)
         .collect();
     let alb_ov = overlap(&sim_alb, &fixture.queries.similar_albums_alb0);
-    assert!(alb_ov >= 7, "similar_release_groups overlap too low: {alb_ov}/10");
+    assert!(
+        alb_ov >= 7,
+        "similar_release_groups overlap too low: {alb_ov}/10"
+    );
 
     let sim_trk: Vec<String> = eng
         .similar_recordings(
@@ -221,7 +226,10 @@ fn golden_parity_v8_2_lite() {
         .map(|t| t.recording_mbid)
         .collect();
     let trk_ov = overlap(&sim_trk, &fixture.queries.similar_tracks_trk0);
-    assert!(trk_ov >= 8, "similar_recordings overlap too low: {trk_ov}/10");
+    assert!(
+        trk_ov >= 8,
+        "similar_recordings overlap too low: {trk_ov}/10"
+    );
 
     let vibe_res: Vec<String> = eng
         .recommend_recordings(
@@ -242,7 +250,10 @@ fn golden_parity_v8_2_lite() {
         .map(|t| t.recording_mbid)
         .collect();
     let vibe_ov = overlap(&vibe_res, &fixture.queries.vibe_tokyo_jazz);
-    assert!(vibe_ov >= 8, "vibe_tokyo_jazz overlap too low: {vibe_ov}/10");
+    assert!(
+        vibe_ov >= 8,
+        "vibe_tokyo_jazz overlap too low: {vibe_ov}/10"
+    );
 
     let mix_res: Vec<String> = eng
         .recommend_recordings(

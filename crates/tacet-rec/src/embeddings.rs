@@ -316,10 +316,7 @@ impl Float32Table {
     }
 
     fn dot_subset_multi(&self, idxs: &[usize], queries: &[&[f32]]) -> Vec<Vec<f32>> {
-        queries
-            .iter()
-            .map(|q| self.dot_subset(idxs, q))
-            .collect()
+        queries.iter().map(|q| self.dot_subset(idxs, q)).collect()
     }
 }
 
@@ -334,9 +331,8 @@ mod tests {
             2 => format!("({}, {})", shape[0], shape[1]),
             _ => panic!("unsupported shape"),
         };
-        let mut header = format!(
-            "{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}"
-        );
+        let mut header =
+            format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}");
         // Align (10 + header_len) to 64 bytes
         while (10 + header.len() + 1) % 64 != 0 {
             header.push(' ');
@@ -387,8 +383,18 @@ mod tests {
                 i8_bytes.push(q as u8);
             }
         }
-        write_npy(&dir.join("t_embeddings_i8.npy"), "|i1", &[rows.len(), dim], &i8_bytes);
-        write_npy(&dir.join("t_scales.npy"), "<f4", &[rows.len()], &scales_bytes);
+        write_npy(
+            &dir.join("t_embeddings_i8.npy"),
+            "|i1",
+            &[rows.len(), dim],
+            &i8_bytes,
+        );
+        write_npy(
+            &dir.join("t_scales.npy"),
+            "<f4",
+            &[rows.len()],
+            &scales_bytes,
+        );
 
         let i8_tbl = EmbeddingTable::load(&dir, "t", None).unwrap();
         let single1 = i8_tbl.dot_subset(&idxs, &q1);
@@ -409,7 +415,9 @@ mod tests {
         }
 
         // 2) NF4 + RHT table
-        let signs: Vec<f32> = (0..dim).map(|j| if j % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let signs: Vec<f32> = (0..dim)
+            .map(|j| if j % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
         let inv_sqrt_d = 1.0 / (dim as f32).sqrt();
         let mut nf4_bytes = Vec::with_capacity(rows.len() * (dim / 2));
         for row in &rows {

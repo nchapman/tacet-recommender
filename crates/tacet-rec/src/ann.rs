@@ -38,9 +38,9 @@ impl BinaryHnswIndex {
         let path_str = path
             .to_str()
             .ok_or_else(|| RecError::Bundle("non-UTF8 path for usearch index".into()))?;
-        index
-            .view(path_str)
-            .map_err(|e| RecError::Bundle(format!("usearch view({}) failed: {e}", path.display())))?;
+        index.view(path_str).map_err(|e| {
+            RecError::Bundle(format!("usearch view({}) failed: {e}", path.display()))
+        })?;
         Ok(Self {
             index,
             signs: signs.to_vec(),
@@ -65,7 +65,11 @@ impl BinaryHnswIndex {
         }
         let q_rot = rht_forward(q_vec, &self.signs);
         let q_bits: Vec<b1x8> = packbits_ge_zero(&q_rot).into_iter().map(b1x8).collect();
-        let k_fetch = n.min(k.saturating_mul(self.oversample_factor).max(self.min_candidates).max(k));
+        let k_fetch = n.min(
+            k.saturating_mul(self.oversample_factor)
+                .max(self.min_candidates)
+                .max(k),
+        );
         let matches = self
             .index
             .search(&q_bits, k_fetch)

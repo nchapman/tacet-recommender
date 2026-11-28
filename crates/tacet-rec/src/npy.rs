@@ -117,8 +117,8 @@ fn parse_npy_header(bytes: &[u8]) -> Result<NpyHeader> {
 
     let descr = extract_quoted_field(hdr_str, "descr")
         .ok_or_else(|| RecError::Bundle(format!("missing descr in .npy header: {hdr_str}")))?;
-    let fortran_order = hdr_str.contains("'fortran_order': True")
-        || hdr_str.contains("\"fortran_order\": True");
+    let fortran_order =
+        hdr_str.contains("'fortran_order': True") || hdr_str.contains("\"fortran_order\": True");
     let shape = extract_shape(hdr_str)
         .ok_or_else(|| RecError::Bundle(format!("missing shape in .npy header: {hdr_str}")))?;
 

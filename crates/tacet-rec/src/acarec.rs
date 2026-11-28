@@ -1,5 +1,7 @@
+use crate::engine::OnnxLifecycle;
 use crate::error::{RecError, Result};
 use crate::math::l2_normalize_inplace;
+use crate::trim_os_allocator;
 use ort::session::{Session, builder::AutoDevicePolicy};
 use ort::value::Tensor;
 use parking_lot::Mutex;
@@ -8,6 +10,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Instant;
 
 #[derive(Debug, Deserialize)]
 struct AcaRecMeta {
@@ -33,16 +36,18 @@ pub struct ContentRecord<'a> {
 
 static RE_REMIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:remix|mix|edit|vip|dub|rework|bootleg)\b").unwrap());
-static RE_LIVE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:live|concert|unplugged|session|bbc|peel|kexp)\b").unwrap());
+static RE_LIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:live|concert|unplugged|session|bbc|peel|kexp)\b").unwrap()
+});
 static RE_ACOUSTIC: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:acoustic|stripped|piano\s+version)\b").unwrap());
 static RE_INSTRUMENTAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:instrumental|karaoke)\b").unwrap());
 static RE_FEAT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:feat\.?|ft\.?|featuring|with)\b").unwrap());
-static RE_REMASTER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:remaster(?:ed)?|anniversary|deluxe|mono|stereo)\b").unwrap());
+static RE_REMASTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:remaster(?:ed)?|anniversary|deluxe|mono|stereo)\b").unwrap()
+});
 
 fn build_acarec_session(onnx_path: &Path, low_memory: bool) -> Result<Session> {
     let env = crate::shared_ort_env()?;
@@ -65,8 +70,8 @@ fn build_acarec_session(onnx_path: &Path, low_memory: bool) -> Result<Session> {
 
 pub struct OnnxAcaRecEncoder {
     onnx_path: PathBuf,
-    low_memory: bool,
-    session: Mutex<Option<Session>>,
+    lifecycle: OnnxLifecycle,
+    session: Mutex<Option<(Session, Instant)>>,
     genre_to_idx: HashMap<String, usize>,
     pub content_dim: usize,
     pub cf_dim: usize,
@@ -75,10 +80,19 @@ pub struct OnnxAcaRecEncoder {
 
 impl OnnxAcaRecEncoder {
     pub fn load(model_dir: &Path) -> Result<Option<Self>> {
-        Self::load_with_options(model_dir, false)
+        Self::load_with_lifecycle(model_dir, OnnxLifecycle::Warm)
     }
 
     pub fn load_with_options(model_dir: &Path, low_memory: bool) -> Result<Option<Self>> {
+        let lifecycle = if low_memory {
+            OnnxLifecycle::Ephemeral
+        } else {
+            OnnxLifecycle::Warm
+        };
+        Self::load_with_lifecycle(model_dir, lifecycle)
+    }
+
+    pub fn load_with_lifecycle(model_dir: &Path, lifecycle: OnnxLifecycle) -> Result<Option<Self>> {
         let onnx_path = model_dir.join("acarec_audio.onnx");
         let meta_path = model_dir.join("acarec_meta.json");
         if !onnx_path.exists() || !meta_path.exists() {
@@ -92,21 +106,33 @@ impl OnnxAcaRecEncoder {
             .map(|(i, g)| (g.to_lowercase(), i))
             .collect();
 
-        let session = if low_memory {
-            None
-        } else {
-            Some(build_acarec_session(&onnx_path, false)?)
+        let session = match lifecycle {
+            OnnxLifecycle::Warm => Some((build_acarec_session(&onnx_path, false)?, Instant::now())),
+            OnnxLifecycle::Ephemeral | OnnxLifecycle::IdleUnload(_) => None,
         };
 
         Ok(Some(Self {
             onnx_path,
-            low_memory,
+            lifecycle,
             session: Mutex::new(session),
             genre_to_idx,
             content_dim: meta.content_dim,
             cf_dim: meta.cf_dim,
             max_ctx: meta.max_ctx,
         }))
+    }
+
+    pub fn evict_idle(&self) {
+        let OnnxLifecycle::IdleUnload(ttl) = self.lifecycle else {
+            return;
+        };
+        let mut guard = self.session.lock();
+        if let Some((_, last_used)) = guard.as_ref()
+            && last_used.elapsed() >= ttl
+        {
+            *guard = None;
+            trim_os_allocator();
+        }
     }
 
     /// Exact match with `build_audio_and_metadata_features` in `src/music_rec/models/acarec.py`.
@@ -181,7 +207,10 @@ impl OnnxAcaRecEncoder {
         ctx_records: &[ContentRecord<'_>],
         ctx_embeddings: &[Vec<f32>],
     ) -> Result<Vec<f32>> {
-        let k = ctx_records.len().min(ctx_embeddings.len()).min(self.max_ctx);
+        let k = ctx_records
+            .len()
+            .min(ctx_embeddings.len())
+            .min(self.max_ctx);
         if k == 0 {
             return Err(RecError::InvalidRequest(
                 "ACARec requires at least 1 context track".into(),
@@ -210,41 +239,52 @@ impl OnnxAcaRecEncoder {
         let cm_t = Tensor::from_array(([1usize, self.max_ctx], ctx_mask))
             .map_err(|e| RecError::Onnx(format!("ctx_mask tensor: {e}")))?;
 
-        let mut pred: Vec<f32> = if self.low_memory {
-            let mut sess = build_acarec_session(&self.onnx_path, true)?;
-            let outputs = sess
-                .run(ort::inputs![
-                    "target_x" => tx_t,
-                    "ctx_x" => cx_t,
-                    "ctx_emb" => ce_t,
-                    "ctx_mask" => cm_t,
-                ])
-                .map_err(|e| RecError::Onnx(format!("acarec run failed: {e}")))?;
-            let (_, data) = outputs["pred_emb"]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| RecError::Onnx(format!("extract pred_emb failed: {e}")))?;
-            data.to_vec()
-        } else {
-            let mut guard = self.session.lock();
-            if guard.is_none() {
-                *guard = Some(build_acarec_session(&self.onnx_path, false)?);
+        let mut pred: Vec<f32> = match self.lifecycle {
+            OnnxLifecycle::Ephemeral => {
+                let mut sess = build_acarec_session(&self.onnx_path, true)?;
+                let outputs = sess
+                    .run(ort::inputs![
+                        "target_x" => tx_t,
+                        "ctx_x" => cx_t,
+                        "ctx_emb" => ce_t,
+                        "ctx_mask" => cm_t,
+                    ])
+                    .map_err(|e| RecError::Onnx(format!("acarec run failed: {e}")))?;
+                let (_, data) = outputs["pred_emb"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| RecError::Onnx(format!("extract pred_emb failed: {e}")))?;
+                data.to_vec()
             }
-            let sess = guard.as_mut().expect("initialized");
-            let outputs = sess
-                .run(ort::inputs![
-                    "target_x" => tx_t,
-                    "ctx_x" => cx_t,
-                    "ctx_emb" => ce_t,
-                    "ctx_mask" => cm_t,
-                ])
-                .map_err(|e| RecError::Onnx(format!("acarec run failed: {e}")))?;
-            let (_, data) = outputs["pred_emb"]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| RecError::Onnx(format!("extract pred_emb failed: {e}")))?;
-            data.to_vec()
+            OnnxLifecycle::IdleUnload(_) | OnnxLifecycle::Warm => {
+                let disable_pattern = matches!(self.lifecycle, OnnxLifecycle::IdleUnload(_));
+                let mut guard = self.session.lock();
+                if guard.is_none() {
+                    *guard = Some((
+                        build_acarec_session(&self.onnx_path, disable_pattern)?,
+                        Instant::now(),
+                    ));
+                }
+                let (sess, last_used) = guard.as_mut().expect("initialized");
+                *last_used = Instant::now();
+                let outputs = sess
+                    .run(ort::inputs![
+                        "target_x" => tx_t,
+                        "ctx_x" => cx_t,
+                        "ctx_emb" => ce_t,
+                        "ctx_mask" => cm_t,
+                    ])
+                    .map_err(|e| RecError::Onnx(format!("acarec run failed: {e}")))?;
+                let (_, data) = outputs["pred_emb"]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| RecError::Onnx(format!("extract pred_emb failed: {e}")))?;
+                data.to_vec()
+            }
         };
 
         l2_normalize_inplace(&mut pred);
+        if matches!(self.lifecycle, OnnxLifecycle::Ephemeral) {
+            trim_os_allocator();
+        }
         Ok(pred)
     }
 }

@@ -121,7 +121,9 @@ mod tests {
 
     #[test]
     fn rht_roundtrip_and_inner_product() {
-        let signs: Vec<f32> = (0..64).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect();
+        let signs: Vec<f32> = (0..64)
+            .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
+            .collect();
         let mut x: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.37).sin()).collect();
         let mut y: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.71).cos()).collect();
         l2_normalize_inplace(&mut x);

@@ -51,6 +51,65 @@ struct ResolvedSeed {
     raw_value: String,
 }
 
+const BG_SAMPLE_SIZE: usize = 512;
+
+fn deterministic_sample_indices(len: usize, max_samples: usize) -> Vec<usize> {
+    if len <= max_samples {
+        return (0..len).collect();
+    }
+    (0..max_samples).map(|i| (i * len) / max_samples).collect()
+}
+
+/// Embedding table selector for low-level row-index scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntityTable {
+    Recording,
+    ReleaseGroup,
+    Artist,
+    Genre,
+}
+
+/// Lifecycle policy for optional ONNX encoders (Vibe and ACARec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnnxLifecycle {
+    /// Keep ONNX sessions and tokenizer resident in RAM (lowest latency, highest RAM).
+    Warm,
+    /// Build ONNX sessions and tokenizer per query and free immediately (lowest idle/peak RAM).
+    Ephemeral,
+    /// Lazy-load on first query and free via `evict_idle_onnx()` after `Duration` without use.
+    IdleUnload(std::time::Duration),
+}
+
+/// Resolved positive/negative query representation reusable across multiple table scoring calls.
+pub struct ResolvedQuery {
+    pub query_vector: Vec<f32>,
+    pub resolved_seeds: Vec<ResolvedSeedInfo>,
+    pub unresolved_seeds: Vec<UnresolvedSeed>,
+    pos: Vec<ResolvedSeed>,
+    neg: Vec<ResolvedSeed>,
+}
+
+impl ResolvedQuery {
+    pub fn basis(&self) -> String {
+        if self.resolved_seeds.len() == 1 {
+            self.resolved_seeds[0].basis.clone()
+        } else if !self.resolved_seeds.is_empty() {
+            "multi_seed".to_string()
+        } else {
+            "none".to_string()
+        }
+    }
+}
+
+/// Exact candidate scores alongside query-specific background distribution statistics
+/// computed on a fixed 512-row sample of the same table.
+#[derive(Debug, Clone)]
+pub struct TableRowScores {
+    pub scores: Vec<f32>,
+    pub bg_mean: f32,
+    pub bg_std: f32,
+}
+
 pub struct RecommenderEngine {
     pub model_version: String,
     pub storage_format: String,
@@ -70,6 +129,11 @@ pub struct RecommenderEngine {
     artist_emb: EmbeddingTable,
     genre_emb: EmbeddingTable,
 
+    bg_track_idxs: Vec<usize>,
+    bg_album_idxs: Vec<usize>,
+    bg_artist_idxs: Vec<usize>,
+    bg_genre_idxs: Vec<usize>,
+
     track_ann: BinaryHnswIndex,
     album_lp_ann: BinaryHnswIndex,
     artist_ann: BinaryHnswIndex,
@@ -86,9 +150,30 @@ pub struct RecommenderEngine {
 /// Options controlling memory vs throughput tradeoffs when loading a bundle.
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
-    /// Minimize RAM usage: lazy-load single ONNX sessions without memory-pattern arenas,
-    /// disable SQLite mmap, and use compact in-memory LRU caches.
+    /// Preset for low-RAM hosts: defaults to no SearchIndex, SQLite mmap disabled,
+    /// compact metadata caches, and ephemeral ONNX sessions unless overridden below.
     pub low_memory: bool,
+    /// Override whether to build the in-memory catalog autocomplete `SearchIndex`.
+    /// Defaults to `!low_memory`.
+    pub build_search_index: Option<bool>,
+    /// Override SQLite `PRAGMA mmap_size` in bytes. Defaults to `0` if `low_memory`, else `256 MiB`.
+    pub sqlite_mmap_bytes: Option<u64>,
+    /// Override ONNX session lifecycle for Vibe & ACARec.
+    /// Defaults to `Ephemeral` if `low_memory`, else `Warm`.
+    pub onnx_lifecycle: Option<OnnxLifecycle>,
+}
+
+impl LoadOptions {
+    /// Embedded preset: disables the unused autocomplete `SearchIndex`, keeps compact
+    /// SQLite caches without mmap, and uses the supplied ONNX lifecycle.
+    pub fn embedded(onnx_lifecycle: OnnxLifecycle) -> Self {
+        Self {
+            low_memory: true,
+            build_search_index: Some(false),
+            sqlite_mmap_bytes: Some(0),
+            onnx_lifecycle: Some(onnx_lifecycle),
+        }
+    }
 }
 
 impl RecommenderEngine {
@@ -100,6 +185,15 @@ impl RecommenderEngine {
     /// Load a compact bundle with explicit memory/throughput options.
     pub fn load_with_options(bundle_path: &Path, opts: &LoadOptions) -> Result<Self> {
         let low_mem = opts.low_memory;
+        let build_search = opts.build_search_index.unwrap_or(!low_mem);
+        let sqlite_mmap =
+            opts.sqlite_mmap_bytes
+                .unwrap_or(if low_mem { 0 } else { 256 * 1024 * 1024 });
+        let onnx_lifecycle = opts.onnx_lifecycle.unwrap_or(if low_mem {
+            OnnxLifecycle::Ephemeral
+        } else {
+            OnnxLifecycle::Warm
+        });
         let model_dir = if bundle_path.join("metadata.sqlite").exists() {
             bundle_path.to_path_buf()
         } else if bundle_path.join("model").join("metadata.sqlite").exists() {
@@ -118,8 +212,9 @@ impl RecommenderEngine {
             serde_json::from_str(&std::fs::read_to_string(model_dir.join("track_ids.json"))?)?;
         let album_ids_raw: Vec<String> =
             serde_json::from_str(&std::fs::read_to_string(model_dir.join("album_ids.json"))?)?;
-        let album_lp_ids: Vec<String> =
-            serde_json::from_str(&std::fs::read_to_string(model_dir.join("album_lp_ids.json"))?)?;
+        let album_lp_ids: Vec<String> = serde_json::from_str(&std::fs::read_to_string(
+            model_dir.join("album_lp_ids.json"),
+        )?)?;
         let artist_ids_raw: Vec<String> =
             serde_json::from_str(&std::fs::read_to_string(model_dir.join("artist_ids.json"))?)?;
         let genre_ids: Vec<String> =
@@ -147,24 +242,34 @@ impl RecommenderEngine {
         let genre_emb = EmbeddingTable::load(&model_dir, "genre", None)?;
         let dim = track_emb.dim();
 
-        let track_ann = BinaryHnswIndex::view(&model_dir.join("tracks_b1.usearch"), &signs, 2, 400)?;
+        let bg_track_idxs = deterministic_sample_indices(track_ids.len(), BG_SAMPLE_SIZE);
+        let bg_album_idxs = deterministic_sample_indices(album_ids.len(), BG_SAMPLE_SIZE);
+        let bg_artist_idxs = deterministic_sample_indices(artist_ids.len(), BG_SAMPLE_SIZE);
+        let bg_genre_idxs = deterministic_sample_indices(genre_ids.len(), genre_ids.len().max(1));
+
+        let track_ann =
+            BinaryHnswIndex::view(&model_dir.join("tracks_b1.usearch"), &signs, 2, 400)?;
         let album_lp_ann =
             BinaryHnswIndex::view(&model_dir.join("albums_lp_b1.usearch"), &signs, 2, 400)?;
         let artist_ann =
             BinaryHnswIndex::view(&model_dir.join("artists_b1.usearch"), &signs, 2, 400)?;
 
-        let metadata = MetadataStore::open_with_options(&model_dir.join("metadata.sqlite"), low_mem)?;
+        let metadata = MetadataStore::open_with_config(
+            &model_dir.join("metadata.sqlite"),
+            sqlite_mmap,
+            low_mem,
+        )?;
         let artist_graph = ArtistGraphRules::load(&model_dir.join("artist_graph.json"));
         let genre_counts = metadata.get_genre_counts();
 
-        let vibe = match OnnxVibeEncoder::load_with_options(&model_dir, dim, low_mem) {
+        let vibe = match OnnxVibeEncoder::load_with_lifecycle(&model_dir, dim, onnx_lifecycle) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("Skipping ONNX Vibe encoder: {e}");
                 None
             }
         };
-        let acarec = match OnnxAcaRecEncoder::load_with_options(&model_dir, low_mem) {
+        let acarec = match OnnxAcaRecEncoder::load_with_lifecycle(&model_dir, onnx_lifecycle) {
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!("Skipping ONNX ACARec encoder: {e}");
@@ -173,8 +278,8 @@ impl RecommenderEngine {
         };
 
         let search_index = Arc::new(OnceLock::new());
-        let search_indexing = Arc::new(AtomicBool::new(!low_mem));
-        if !low_mem {
+        let search_indexing = Arc::new(AtomicBool::new(build_search));
+        if build_search {
             let db_path = metadata.db_path().to_path_buf();
             let t_ids = Arc::clone(&track_ids);
             let a_ids = Arc::clone(&album_ids);
@@ -219,6 +324,10 @@ impl RecommenderEngine {
             album_emb,
             artist_emb,
             genre_emb,
+            bg_track_idxs,
+            bg_album_idxs,
+            bg_artist_idxs,
+            bg_genre_idxs,
             track_ann,
             album_lp_ann,
             artist_ann,
@@ -389,6 +498,14 @@ impl RecommenderEngine {
         out
     }
 
+    pub fn has_vibe(&self) -> bool {
+        self.vibe.is_some()
+    }
+
+    pub fn has_acarec(&self) -> bool {
+        self.acarec.is_some()
+    }
+
     pub fn encode_vibe(&self, text: &str) -> Result<Vec<f32>> {
         let vibe = self
             .vibe
@@ -398,11 +515,206 @@ impl RecommenderEngine {
     }
 
     pub fn track_embedding(&self, idx: usize) -> Vec<f32> {
+        if idx >= self.track_ids.len() {
+            return vec![0.0; self.dim];
+        }
         self.track_emb.get_row(idx)
     }
 
+    pub fn album_embedding(&self, idx: usize) -> Vec<f32> {
+        if idx >= self.album_ids.len() {
+            return vec![0.0; self.dim];
+        }
+        self.album_emb.get_row(idx)
+    }
+
+    pub fn artist_embedding(&self, idx: usize) -> Vec<f32> {
+        if idx >= self.artist_ids.len() {
+            return vec![0.0; self.dim];
+        }
+        self.artist_emb.get_row(idx)
+    }
+
+    pub fn genre_embedding(&self, idx: usize) -> Vec<f32> {
+        if idx >= self.genre_ids.len() {
+            return vec![0.0; self.dim];
+        }
+        self.genre_emb.get_row(idx)
+    }
+
     pub fn track_dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
-        self.track_emb.dot_subset(idxs, q_vec)
+        if q_vec.len() != self.dim {
+            return vec![0.0; idxs.len()];
+        }
+        let max_len = self.track_ids.len();
+        let mut valid_pos = Vec::with_capacity(idxs.len());
+        let mut valid_idxs = Vec::with_capacity(idxs.len());
+        for (pos, &idx) in idxs.iter().enumerate() {
+            if idx < max_len {
+                valid_pos.push(pos);
+                valid_idxs.push(idx);
+            }
+        }
+        if valid_idxs.len() == idxs.len() {
+            return self.track_emb.dot_subset(idxs, q_vec);
+        }
+        let mut out = vec![0.0; idxs.len()];
+        if !valid_idxs.is_empty() {
+            let dots = self.track_emb.dot_subset(&valid_idxs, q_vec);
+            for (pos, score) in valid_pos.into_iter().zip(dots) {
+                out[pos] = score;
+            }
+        }
+        out
+    }
+
+    /// Resolve a track identifier (MBID, alias, or ISRC) directly to `(canonical_mbid, row_index)`.
+    pub fn resolve_track_index(&self, value: &str) -> Option<(String, usize)> {
+        let id = self.resolve_track_id(value)?;
+        let idx = self.track_ids.get_index(&id)?;
+        Some((id, idx))
+    }
+
+    /// Resolve an album identifier (Release Group MBID, alias, or UPC/barcode) to `(canonical_mbid, row_index)`.
+    pub fn resolve_album_index(&self, value: &str) -> Option<(String, usize)> {
+        let id = self.resolve_album_id(value)?;
+        let idx = self.album_ids.get_index(&id)?;
+        Some((id, idx))
+    }
+
+    /// Resolve an artist identifier (MBID, alias, name, or track ID) to `(canonical_mbid, row_index)`.
+    pub fn resolve_artist_index(&self, value: &str) -> Option<(String, usize)> {
+        let id = self.resolve_artist_id(value)?;
+        let idx = self.artist_ids.get_index(&id)?;
+        Some((id, idx))
+    }
+
+    /// Resolve a genre name (case-insensitive) to its `genre_emb` row index.
+    pub fn resolve_genre_index(&self, name: &str) -> Option<usize> {
+        self.genre_to_idx.get(&name.trim().to_lowercase()).copied()
+    }
+
+    /// True if two artist MBIDs are the same artist or known self-aliases in `artist_graph.json`.
+    pub fn is_self_alias(&self, a_mbid: &str, b_mbid: &str) -> bool {
+        self.artist_graph.is_self_alias(a_mbid, b_mbid)
+    }
+
+    /// True if two artist MBIDs are self-aliases or related side projects in `artist_graph.json`.
+    pub fn is_same_artist_family(&self, a_mbid: &str, b_mbid: &str) -> bool {
+        self.artist_graph.same_family(a_mbid, b_mbid)
+    }
+
+    /// Look up the MusicBrainz work ID for a recording in the bundle (for cover/version dedup).
+    pub fn track_work_id(&self, recording_mbid: &str) -> Option<String> {
+        self.metadata
+            .get_track(recording_mbid)
+            .and_then(|m| m.work_id.clone())
+    }
+
+    /// Drop idle ONNX sessions (for `OnnxLifecycle::IdleUnload`) and trim OS allocator arenas.
+    pub fn evict_idle_onnx(&self) {
+        if let Some(v) = &self.vibe {
+            v.evict_idle();
+        }
+        if let Some(a) = &self.acarec {
+            a.evict_idle();
+        }
+    }
+
+    /// Resolve positive/negative seeds once into a reusable `ResolvedQuery` for low-level row scoring.
+    pub fn resolve_query(
+        &self,
+        seeds: &[SeedSpec],
+        cold_recordings: &[ColdRecordingSeed],
+    ) -> Option<ResolvedQuery> {
+        let (q_opt, pos, neg, resolved_seeds, unresolved_seeds) =
+            self.resolve_all_seeds(seeds, cold_recordings);
+        let query_vector = q_opt?;
+        Some(ResolvedQuery {
+            query_vector,
+            resolved_seeds,
+            unresolved_seeds,
+            pos,
+            neg,
+        })
+    }
+
+    /// Score arbitrary pre-resolved row indices in a single embedding table against a `ResolvedQuery`,
+    /// returning exact scores along with the query-specific mean and standard deviation over a fixed
+    /// 512-row background sample of the same table (for cross-table z-score calibration).
+    pub fn score_table_rows(
+        &self,
+        table: EntityTable,
+        row_idxs: &[usize],
+        query: &ResolvedQuery,
+        opts: &RerankOptions,
+    ) -> TableRowScores {
+        if query.query_vector.len() != self.dim {
+            return TableRowScores {
+                scores: vec![0.0; row_idxs.len()],
+                bg_mean: 0.0,
+                bg_std: 1.0,
+            };
+        }
+        let (mat, bg_idxs, table_len) = match table {
+            EntityTable::Recording => (
+                &self.track_emb,
+                self.bg_track_idxs.as_slice(),
+                self.track_ids.len(),
+            ),
+            EntityTable::ReleaseGroup => (
+                &self.album_emb,
+                self.bg_album_idxs.as_slice(),
+                self.album_ids.len(),
+            ),
+            EntityTable::Artist => (
+                &self.artist_emb,
+                self.bg_artist_idxs.as_slice(),
+                self.artist_ids.len(),
+            ),
+            EntityTable::Genre => (
+                &self.genre_emb,
+                self.bg_genre_idxs.as_slice(),
+                self.genre_ids.len(),
+            ),
+        };
+        if row_idxs.iter().all(|&i| i < table_len) {
+            return self.score_rows_with_bg(
+                mat,
+                bg_idxs,
+                row_idxs,
+                &query.query_vector,
+                &query.pos,
+                &query.neg,
+                opts,
+            );
+        }
+        let mut valid_pos = Vec::with_capacity(row_idxs.len());
+        let mut valid_idxs = Vec::with_capacity(row_idxs.len());
+        for (pos, &idx) in row_idxs.iter().enumerate() {
+            if idx < table_len {
+                valid_pos.push(pos);
+                valid_idxs.push(idx);
+            }
+        }
+        let mut scores = vec![f32::NEG_INFINITY; row_idxs.len()];
+        let valid = self.score_rows_with_bg(
+            mat,
+            bg_idxs,
+            &valid_idxs,
+            &query.query_vector,
+            &query.pos,
+            &query.neg,
+            opts,
+        );
+        for (pos, s) in valid_pos.into_iter().zip(valid.scores) {
+            scores[pos] = s;
+        }
+        TableRowScores {
+            scores,
+            bg_mean: valid.bg_mean,
+            bg_std: valid.bg_std,
+        }
     }
 
     pub fn predict_cold_recording(
@@ -615,7 +927,9 @@ impl RecommenderEngine {
                 "genre" => {
                     let g = q.value.trim().to_lowercase();
                     match self.genre_to_idx.get(&g) {
-                        Some(&idx) => (Some(self.genre_ids[idx].clone()), Some("genre".to_string())),
+                        Some(&idx) => {
+                            (Some(self.genre_ids[idx].clone()), Some("genre".to_string()))
+                        }
                         None => (None, None),
                     }
                 }
@@ -941,11 +1255,19 @@ impl RecommenderEngine {
             let alpha = (0.48 * w_m / (w_e + w_m)).min(0.34);
 
             let mean_e = ent_scores.iter().sum::<f32>() / n as f32;
-            let std_e = (ent_scores.iter().map(|&s| (s - mean_e).powi(2)).sum::<f32>() / n as f32)
+            let std_e = (ent_scores
+                .iter()
+                .map(|&s| (s - mean_e).powi(2))
+                .sum::<f32>()
+                / n as f32)
                 .sqrt()
                 .max(1e-4);
             let mean_m = mood_scores.iter().sum::<f32>() / n as f32;
-            let std_m = (mood_scores.iter().map(|&s| (s - mean_m).powi(2)).sum::<f32>() / n as f32)
+            let std_m = (mood_scores
+                .iter()
+                .map(|&s| (s - mean_m).powi(2))
+                .sum::<f32>()
+                / n as f32)
                 .sqrt()
                 .max(1e-4);
 
@@ -1311,7 +1633,10 @@ impl RecommenderEngine {
                 continue;
             };
             if is_non_music_title(&tm.title)
-                || tm.artist_names.first().is_some_and(|n| is_placeholder_name(n))
+                || tm
+                    .artist_names
+                    .first()
+                    .is_some_and(|n| is_placeholder_name(n))
             {
                 continue;
             }
@@ -1620,13 +1945,13 @@ impl RecommenderEngine {
         }
 
         let has_year_filter = opts.release_year_min.is_some() || opts.release_year_max.is_some();
-        let lp_k = self.album_lp_ids.len().min(
-            (opts.limit * 45).max(if has_year_filter || vibe_dec_range.is_some() {
+        let lp_k = self.album_lp_ids.len().min((opts.limit * 45).max(
+            if has_year_filter || vibe_dec_range.is_some() {
                 3000
             } else {
                 900
-            }),
-        );
+            },
+        ));
         let mut raw_lp_keys = self.album_lp_ann.search_candidates(&query, lp_k)?;
         if pos.len() > 1 {
             let mut seen: HashSet<usize> = raw_lp_keys.iter().copied().collect();
@@ -1634,7 +1959,10 @@ impl RecommenderEngine {
             ranked_pos.sort_by(|&a, &b| pos[b].weight.total_cmp(&pos[a].weight));
             let per_probe_k = (lp_k / 3).clamp(150, 600).min(self.album_lp_ids.len());
             for &pi in ranked_pos.iter().take(4) {
-                for key in self.album_lp_ann.search_candidates(&pos[pi].vector, per_probe_k)? {
+                for key in self
+                    .album_lp_ann
+                    .search_candidates(&pos[pi].vector, per_probe_k)?
+                {
                     if seen.insert(key) {
                         raw_lp_keys.push(key);
                     }
@@ -1692,7 +2020,8 @@ impl RecommenderEngine {
                         scores[j] -= 0.015;
                     }
                     if !seed_musicology.is_empty() {
-                        scores[j] += 0.045 * musicology_overlap(&seed_musicology, am.musicology.as_ref());
+                        scores[j] +=
+                            0.045 * musicology_overlap(&seed_musicology, am.musicology.as_ref());
                     }
                     if let Some((dec_lo, dec_hi)) = vibe_dec_range
                         && let Some(yr) = am.release_year
@@ -1757,8 +2086,8 @@ impl RecommenderEngine {
                         continue;
                     }
                     if suppress_worship
-                    && (has_worship_genres(&am.genres) || has_worship_genres(&am.tags))
-                {
+                        && (has_worship_genres(&am.genres) || has_worship_genres(&am.tags))
+                    {
                         continue;
                     }
                     if eff_min_pop > 0 && am.popularity.unwrap_or(0) < eff_min_pop {
@@ -1783,12 +2112,8 @@ impl RecommenderEngine {
                 let sub_scores: Vec<f32> = pre_pos.iter().map(|&p| scores[p]).collect();
                 let sub_idxs: Vec<usize> = pre_pos.iter().map(|&p| idxs[p]).collect();
                 let sub_embs = self.album_emb.get_rows(&sub_idxs);
-                let (sel_local, sel_sc) = Self::mmr_select_indices(
-                    &sub_scores,
-                    &sub_embs,
-                    opts.diversity,
-                    pre_pos.len(),
-                );
+                let (sel_local, sel_sc) =
+                    Self::mmr_select_indices(&sub_scores, &sub_embs, opts.diversity, pre_pos.len());
                 sel_local
                     .into_iter()
                     .zip(sel_sc)
@@ -1940,22 +2265,21 @@ impl RecommenderEngine {
                 excluded.insert(c);
             }
         }
-        let add_genres = |genres: &[String],
-                          exact: &mut HashSet<String>,
-                          tokens: &mut HashSet<String>| {
-            for g in genres {
-                let gl = g.trim().to_lowercase();
-                if gl.is_empty() {
-                    continue;
-                }
-                exact.insert(gl.clone());
-                for w in gl.replace('-', " ").split_whitespace() {
-                    if w.len() >= 3 && !matches!(w, "pop" | "new" | "the" | "and" | "modern") {
-                        tokens.insert(w.to_string());
+        let add_genres =
+            |genres: &[String], exact: &mut HashSet<String>, tokens: &mut HashSet<String>| {
+                for g in genres {
+                    let gl = g.trim().to_lowercase();
+                    if gl.is_empty() {
+                        continue;
+                    }
+                    exact.insert(gl.clone());
+                    for w in gl.replace('-', " ").split_whitespace() {
+                        if w.len() >= 3 && !matches!(w, "pop" | "new" | "the" | "and" | "modern") {
+                            tokens.insert(w.to_string());
+                        }
                     }
                 }
-            }
-        };
+            };
 
         for rs in pos.iter().chain(neg.iter()) {
             let is_pos = rs.weight > 0.0;
@@ -2001,8 +2325,8 @@ impl RecommenderEngine {
         if opts.peer_scale {
             if let Some(&ref_fol) = seed_followers.iter().min() {
                 if ref_fol >= 50_000 {
-                    eff_min_fol = eff_min_fol
-                        .max(((ref_fol as f64 * 0.02) as i64).clamp(10_000, 150_000));
+                    eff_min_fol =
+                        eff_min_fol.max(((ref_fol as f64 * 0.02) as i64).clamp(10_000, 150_000));
                     min_prim_tracks = 8;
                 } else {
                     eff_min_fol = eff_min_fol.max(250);
@@ -2052,7 +2376,9 @@ impl RecommenderEngine {
         };
 
         if opts.peer_scale
-            && (!seed_pops.is_empty() || !seed_genre_tokens.is_empty() || !seed_musicology.is_empty())
+            && (!seed_pops.is_empty()
+                || !seed_genre_tokens.is_empty()
+                || !seed_musicology.is_empty())
         {
             for (j, &raw_idx) in idxs.iter().enumerate() {
                 let aid = self.artist_ids.get_id(raw_idx);
@@ -2064,7 +2390,8 @@ impl RecommenderEngine {
                         scores[j] += 0.032 * (acc as f32);
                     }
                     if !seed_musicology.is_empty() {
-                        scores[j] += 0.045 * musicology_overlap(&seed_musicology, am.musicology.as_ref());
+                        scores[j] +=
+                            0.045 * musicology_overlap(&seed_musicology, am.musicology.as_ref());
                     }
                     if !seed_genre_tokens.is_empty() && !am.genres.is_empty() {
                         let mut c_ex = HashSet::new();
@@ -2124,12 +2451,8 @@ impl RecommenderEngine {
                 let sub_scores: Vec<f32> = pre_pos.iter().map(|&p| scores[p]).collect();
                 let sub_idxs: Vec<usize> = pre_pos.iter().map(|&p| idxs[p]).collect();
                 let sub_embs = self.artist_emb.get_rows(&sub_idxs);
-                let (sel_local, sel_sc) = Self::mmr_select_indices(
-                    &sub_scores,
-                    &sub_embs,
-                    opts.diversity,
-                    pre_pos.len(),
-                );
+                let (sel_local, sel_sc) =
+                    Self::mmr_select_indices(&sub_scores, &sub_embs, opts.diversity, pre_pos.len());
                 sel_local
                     .into_iter()
                     .zip(sel_sc)
@@ -2211,64 +2534,191 @@ impl RecommenderEngine {
         })
     }
 
-    fn score_candidate_indices(
+    #[allow(clippy::too_many_arguments)]
+    fn score_rows_with_bg(
+        &self,
         table: &EmbeddingTable,
+        bg_idxs: &[usize],
         cand_idxs: &[usize],
         q_vec: &[f32],
         pos: &[ResolvedSeed],
         neg: &[ResolvedSeed],
         opts: &RerankOptions,
-    ) -> Vec<f32> {
-        let mut all_q: Vec<&[f32]> = Vec::with_capacity(1 + pos.len() + neg.len());
-        all_q.push(q_vec);
-        let use_lse = pos.len() > 1;
-        if use_lse {
-            for r in pos {
-                all_q.push(&r.vector);
+    ) -> TableRowScores {
+        if cand_idxs.is_empty() {
+            return TableRowScores {
+                scores: Vec::new(),
+                bg_mean: 0.0,
+                bg_std: 1.0,
+            };
+        }
+
+        let ent_pos: Vec<&ResolvedSeed> = pos.iter().filter(|r| r.basis != "mood").collect();
+        let mood_pos: Vec<&ResolvedSeed> = pos.iter().filter(|r| r.basis == "mood").collect();
+        let has_both = !ent_pos.is_empty() && !mood_pos.is_empty();
+
+        let mood_comb: Option<Vec<f32>> = if has_both {
+            let mut m_vec = vec![0.0f32; self.dim];
+            for r in &mood_pos {
+                for (a, &b) in m_vec.iter_mut().zip(r.vector.iter()) {
+                    *a += r.weight * b;
+                }
             }
-        }
-        let neg_offset = all_q.len();
-        for r in neg {
-            all_q.push(&r.vector);
-        }
-
-        let dots = table.dot_subset_multi(cand_idxs, &all_q);
-        let mut scores = Vec::with_capacity(cand_idxs.len());
-
-        let pos_w_sum: f32 = if use_lse {
-            pos.iter().map(|r| r.weight).sum::<f32>().max(1e-8)
+            l2_normalize_inplace(&mut m_vec);
+            Some(m_vec)
         } else {
-            1.0
+            None
         };
 
-        for (i, &base) in dots[0].iter().enumerate() {
-            let mut s = base;
+        let mut all_q: Vec<&[f32]> = Vec::new();
+        let (ent_start, mood_comb_idx, use_lse) = if let Some(ref mv) = mood_comb {
+            let start = all_q.len();
+            for r in &ent_pos {
+                all_q.push(r.vector.as_slice());
+            }
+            let m_idx = all_q.len();
+            all_q.push(mv.as_slice());
+            (start, Some(m_idx), false)
+        } else {
+            all_q.push(q_vec);
+            let use_lse = pos.len() > 1;
             if use_lse {
-                let mut m = f32::NEG_INFINITY;
-                for p in 0..pos.len() {
-                    let v = dots[1 + p][i] * opts.lse_temp;
-                    if v > m {
-                        m = v;
-                    }
+                for r in pos {
+                    all_q.push(r.vector.as_slice());
                 }
-                let mut acc = 0.0f32;
-                for (p, rs) in pos.iter().enumerate() {
-                    acc += (rs.weight / pos_w_sum) * (dots[1 + p][i] * opts.lse_temp - m).exp();
-                }
-                let lse = (m + acc.max(1e-12).ln()) / opts.lse_temp;
-                s = 0.5 * s + 0.5 * lse;
             }
-            if !neg.is_empty() {
-                s -= compute_negative_penalty(
-                    neg,
-                    |k| dots[neg_offset + k][i],
-                    opts.neg_beta,
-                    opts.neg_tau,
-                );
-            }
-            scores.push(s);
+            (0usize, None, use_lse)
+        };
+        let neg_offset = all_q.len();
+        for r in neg {
+            all_q.push(r.vector.as_slice());
         }
-        scores
+
+        let score_group_lse =
+            |dots: &[Vec<f32>], group: &[&ResolvedSeed], start: usize| -> Vec<f32> {
+                let n = dots[start].len();
+                if group.len() == 1 {
+                    return dots[start].clone();
+                }
+                let w_sum: f32 = group.iter().map(|r| r.weight).sum::<f32>().max(1e-8);
+                let mut out = Vec::with_capacity(n);
+                #[allow(clippy::needless_range_loop)]
+                for i in 0..n {
+                    let mut m = f32::NEG_INFINITY;
+                    for g_i in 0..group.len() {
+                        let v = dots[start + g_i][i] * opts.lse_temp;
+                        if v > m {
+                            m = v;
+                        }
+                    }
+                    let mut acc = 0.0f32;
+                    for (g_i, rs) in group.iter().enumerate() {
+                        acc +=
+                            (rs.weight / w_sum) * (dots[start + g_i][i] * opts.lse_temp - m).exp();
+                    }
+                    out.push((m + acc.max(1e-12).ln()) / opts.lse_temp);
+                }
+                out
+            };
+
+        // Peer-scale entity+mood calibration and background (mu, sigma) computed once on the fixed
+        // background sample so normalization is invariant to candidate pool size or composition.
+        let bg_dots = if bg_idxs.is_empty() {
+            Vec::new()
+        } else {
+            table.dot_subset_multi(bg_idxs, &all_q)
+        };
+
+        let mood_cal: Option<(f32, f32, f32, f32, f32)> = if let Some(m_idx) = mood_comb_idx {
+            let w_e: f32 = ent_pos.iter().map(|r| r.weight).sum();
+            let w_m: f32 = mood_pos.iter().map(|r| r.weight).sum();
+            let alpha = (0.48 * w_m / (w_e + w_m)).min(0.34);
+            if !bg_dots.is_empty() {
+                let bg_e = score_group_lse(&bg_dots, &ent_pos, ent_start);
+                let bg_m = &bg_dots[m_idx];
+                let (mean_e, std_e) = mean_std(&bg_e);
+                let (mean_m, std_m) = mean_std(bg_m);
+                Some((alpha, mean_e, std_e, mean_m, std_m))
+            } else {
+                Some((alpha, 0.0, 1.0, 0.0, 1.0))
+            }
+        } else {
+            None
+        };
+
+        let combine_dots = |dots: &[Vec<f32>]| -> Vec<f32> {
+            let n = dots[0].len();
+            let mut out = if let (Some(m_idx), Some((alpha, mean_e, std_e, mean_m, std_m))) =
+                (mood_comb_idx, mood_cal)
+            {
+                let ent_s = score_group_lse(dots, &ent_pos, ent_start);
+                let mood_s = &dots[m_idx];
+                ent_s
+                    .iter()
+                    .zip(mood_s.iter())
+                    .map(|(&es, &ms)| {
+                        let ms_adj = mean_e + (ms - mean_m) * (std_e / std_m);
+                        (1.0 - alpha) * es + alpha * ms_adj
+                    })
+                    .collect()
+            } else {
+                let pos_w_sum: f32 = if use_lse {
+                    pos.iter().map(|r| r.weight).sum::<f32>().max(1e-8)
+                } else {
+                    1.0
+                };
+                let mut scores = Vec::with_capacity(n);
+                for (i, &base) in dots[0].iter().enumerate() {
+                    let mut s = base;
+                    if use_lse {
+                        let mut m = f32::NEG_INFINITY;
+                        for p in 0..pos.len() {
+                            let v = dots[1 + p][i] * opts.lse_temp;
+                            if v > m {
+                                m = v;
+                            }
+                        }
+                        let mut acc = 0.0f32;
+                        for (p, rs) in pos.iter().enumerate() {
+                            acc += (rs.weight / pos_w_sum)
+                                * (dots[1 + p][i] * opts.lse_temp - m).exp();
+                        }
+                        let lse = (m + acc.max(1e-12).ln()) / opts.lse_temp;
+                        s = 0.5 * s + 0.5 * lse;
+                    }
+                    scores.push(s);
+                }
+                scores
+            };
+
+            if !neg.is_empty() {
+                for (i, s) in out.iter_mut().enumerate() {
+                    *s -= compute_negative_penalty(
+                        neg,
+                        |k| dots[neg_offset + k][i],
+                        opts.neg_beta,
+                        opts.neg_tau,
+                    );
+                }
+            }
+            out
+        };
+
+        let (bg_mean, bg_std) = if !bg_dots.is_empty() {
+            let bg_scores = combine_dots(&bg_dots);
+            mean_std(&bg_scores)
+        } else {
+            (0.0, 1.0)
+        };
+
+        let cand_dots = table.dot_subset_multi(cand_idxs, &all_q);
+        let scores = combine_dots(&cand_dots);
+
+        TableRowScores {
+            scores,
+            bg_mean,
+            bg_std,
+        }
     }
 
     /// Rerank a caller-supplied list of candidate recordings (MBIDs or ISRCs) against weighted seeds.
@@ -2331,19 +2781,29 @@ impl RecommenderEngine {
             });
         }
 
-        let mut raw_scores = Self::score_candidate_indices(
-            &self.track_emb,
-            &cand_idxs,
-            &q_vec,
-            &pos,
-            &neg,
-            opts,
-        );
+        let mut raw_scores = self
+            .score_rows_with_bg(
+                &self.track_emb,
+                &self.bg_track_idxs,
+                &cand_idxs,
+                &q_vec,
+                &pos,
+                &neg,
+                opts,
+            )
+            .scores;
+
+        let needs_meta_upfront =
+            opts.audio_filters.is_some() || opts.novelty.abs() > 1e-6 || opts.max_per_artist > 0;
 
         let mut kept: Vec<(usize, String, f32, Option<Arc<crate::sqlite::TrackMeta>>)> =
             Vec::with_capacity(cand_idxs.len());
         for i in 0..cand_idxs.len() {
-            let tm = self.metadata.get_track(&cand_ids[i]);
+            let tm = if needs_meta_upfront {
+                self.metadata.get_track(&cand_ids[i])
+            } else {
+                None
+            };
             if let Some(ref af) = opts.audio_filters {
                 let taf = tm.as_ref().and_then(|m| m.audio_features.as_ref());
                 if !af.matches(taf) {
@@ -2383,10 +2843,12 @@ impl RecommenderEngine {
 
         let limit = opts.limit.unwrap_or(kept.len()).min(kept.len());
         let final_order: Vec<(usize, f32)> = if opts.diversity > 1e-4 && limit > 1 {
-            let pool_idxs: Vec<usize> = kept.iter().map(|x| x.0).collect();
-            let pool_scores: Vec<f32> = kept.iter().map(|x| x.2).collect();
+            let mmr_cap = (limit.saturating_mul(8)).max(250).min(kept.len());
+            let pool_idxs: Vec<usize> = kept[..mmr_cap].iter().map(|x| x.0).collect();
+            let pool_scores: Vec<f32> = kept[..mmr_cap].iter().map(|x| x.2).collect();
             let pool_embs = self.track_emb.get_rows(&pool_idxs);
-            let (sel, sc) = Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
+            let (sel, sc) =
+                Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
             sel.into_iter().zip(sc).collect()
         } else {
             (0..limit).map(|i| (i, kept[i].2)).collect()
@@ -2395,7 +2857,14 @@ impl RecommenderEngine {
         let recordings = final_order
             .into_iter()
             .map(|(k_i, score)| {
-                let (_, ref tid, _, ref tm) = kept[k_i];
+                let (_, ref tid, _, ref cached_tm) = kept[k_i];
+                let fetched_tm;
+                let tm = if cached_tm.is_some() {
+                    cached_tm
+                } else {
+                    fetched_tm = self.metadata.get_track(tid);
+                    &fetched_tm
+                };
                 let (title, artists, rg_mbid, rg_title, isrc, work_mbid, genres, af) =
                     if let Some(m) = tm {
                         let artists: Vec<ArtistRef> = m
@@ -2505,19 +2974,27 @@ impl RecommenderEngine {
             });
         }
 
-        let scores = Self::score_candidate_indices(
-            &self.album_emb,
-            &cand_idxs,
-            &q_vec,
-            &pos,
-            &neg,
-            opts,
-        );
+        let scores = self
+            .score_rows_with_bg(
+                &self.album_emb,
+                &self.bg_album_idxs,
+                &cand_idxs,
+                &q_vec,
+                &pos,
+                &neg,
+                opts,
+            )
+            .scores;
 
+        let needs_meta_upfront = opts.max_per_artist > 0;
         let mut kept: Vec<(usize, String, f32, Option<Arc<crate::sqlite::AlbumMeta>>)> = (0
             ..cand_idxs.len())
             .map(|i| {
-                let am = self.metadata.get_album(&cand_ids[i]);
+                let am = if needs_meta_upfront {
+                    self.metadata.get_album(&cand_ids[i])
+                } else {
+                    None
+                };
                 (cand_idxs[i], cand_ids[i].clone(), scores[i], am)
             })
             .collect();
@@ -2545,10 +3022,12 @@ impl RecommenderEngine {
 
         let limit = opts.limit.unwrap_or(kept.len()).min(kept.len());
         let final_order: Vec<(usize, f32)> = if opts.diversity > 1e-4 && limit > 1 {
-            let pool_idxs: Vec<usize> = kept.iter().map(|x| x.0).collect();
-            let pool_scores: Vec<f32> = kept.iter().map(|x| x.2).collect();
+            let mmr_cap = (limit.saturating_mul(8)).max(250).min(kept.len());
+            let pool_idxs: Vec<usize> = kept[..mmr_cap].iter().map(|x| x.0).collect();
+            let pool_scores: Vec<f32> = kept[..mmr_cap].iter().map(|x| x.2).collect();
             let pool_embs = self.album_emb.get_rows(&pool_idxs);
-            let (sel, sc) = Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
+            let (sel, sc) =
+                Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
             sel.into_iter().zip(sc).collect()
         } else {
             (0..limit).map(|i| (i, kept[i].2)).collect()
@@ -2557,33 +3036,49 @@ impl RecommenderEngine {
         let release_groups = final_order
             .into_iter()
             .map(|(k_i, score)| {
-                let (_, ref aid, _, ref am) = kept[k_i];
-                let (title, artist, artist_mbids, primary_type, total_tracks, release_year, label, upc, cohesion) =
-                    if let Some(m) = am {
-                        (
-                            clean_album_display_title(&m.title),
-                            m.artist.clone(),
-                            m.artist_ids.clone(),
-                            m.album_type.clone(),
-                            m.total_tracks,
-                            m.release_year,
-                            m.label.clone(),
-                            m.upc.clone(),
-                            m.cohesion,
-                        )
-                    } else {
-                        (
-                            String::new(),
-                            String::new(),
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                    };
+                let (_, ref aid, _, ref cached_am) = kept[k_i];
+                let fetched_am;
+                let am = if cached_am.is_some() {
+                    cached_am
+                } else {
+                    fetched_am = self.metadata.get_album(aid);
+                    &fetched_am
+                };
+                let (
+                    title,
+                    artist,
+                    artist_mbids,
+                    primary_type,
+                    total_tracks,
+                    release_year,
+                    label,
+                    upc,
+                    cohesion,
+                ) = if let Some(m) = am {
+                    (
+                        clean_album_display_title(&m.title),
+                        m.artist.clone(),
+                        m.artist_ids.clone(),
+                        m.album_type.clone(),
+                        m.total_tracks,
+                        m.release_year,
+                        m.label.clone(),
+                        m.upc.clone(),
+                        m.cohesion,
+                    )
+                } else {
+                    (
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                };
                 ReleaseGroupItem {
                     release_group_mbid: aid.clone(),
                     upc,
@@ -2660,14 +3155,17 @@ impl RecommenderEngine {
             });
         }
 
-        let scores = Self::score_candidate_indices(
-            &self.artist_emb,
-            &cand_idxs,
-            &q_vec,
-            &pos,
-            &neg,
-            opts,
-        );
+        let scores = self
+            .score_rows_with_bg(
+                &self.artist_emb,
+                &self.bg_artist_idxs,
+                &cand_idxs,
+                &q_vec,
+                &pos,
+                &neg,
+                opts,
+            )
+            .scores;
 
         let mut kept: Vec<(usize, String, f32)> = (0..cand_idxs.len())
             .map(|i| (cand_idxs[i], cand_ids[i].clone(), scores[i]))
@@ -2676,10 +3174,12 @@ impl RecommenderEngine {
 
         let limit = opts.limit.unwrap_or(kept.len()).min(kept.len());
         let final_order: Vec<(usize, f32)> = if opts.diversity > 1e-4 && limit > 1 {
-            let pool_idxs: Vec<usize> = kept.iter().map(|x| x.0).collect();
-            let pool_scores: Vec<f32> = kept.iter().map(|x| x.2).collect();
+            let mmr_cap = (limit.saturating_mul(8)).max(250).min(kept.len());
+            let pool_idxs: Vec<usize> = kept[..mmr_cap].iter().map(|x| x.0).collect();
+            let pool_scores: Vec<f32> = kept[..mmr_cap].iter().map(|x| x.2).collect();
             let pool_embs = self.artist_emb.get_rows(&pool_idxs);
-            let (sel, sc) = Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
+            let (sel, sc) =
+                Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
             sel.into_iter().zip(sc).collect()
         } else {
             (0..limit).map(|i| (i, kept[i].2)).collect()
@@ -2714,6 +3214,16 @@ impl RecommenderEngine {
     }
 }
 
+fn mean_std(vals: &[f32]) -> (f32, f32) {
+    if vals.is_empty() {
+        return (0.0, 1.0);
+    }
+    let n = vals.len() as f32;
+    let mean = vals.iter().sum::<f32>() / n;
+    let var = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / n;
+    (mean, var.sqrt().max(1e-4))
+}
+
 /// Remove only the positive projection along each negative seed so strong negative
 /// weights or multiple skips never flip the query vector into an antipode.
 fn apply_orthogonal_negative_projection(q: &mut [f32], neg: &[ResolvedSeed]) {
@@ -2730,12 +3240,7 @@ fn apply_orthogonal_negative_projection(q: &mut [f32], neg: &[ResolvedSeed]) {
 }
 
 /// Compute bounded accumulated hinge penalty preserving absolute negative weight magnitude.
-fn compute_negative_penalty<F>(
-    neg: &[ResolvedSeed],
-    sim_at: F,
-    neg_beta: f32,
-    neg_tau: f32,
-) -> f32
+fn compute_negative_penalty<F>(neg: &[ResolvedSeed], sim_at: F, neg_beta: f32, neg_tau: f32) -> f32
 where
     F: Fn(usize) -> f32,
 {
@@ -2834,5 +3339,15 @@ mod tests {
             vec![0, 2],
             "high diversity should pick orthogonal item 2 over duplicate item 1"
         );
+    }
+
+    #[test]
+    fn deterministic_sample_indices_covers_range_evenly() {
+        assert_eq!(deterministic_sample_indices(4, 512), vec![0, 1, 2, 3]);
+        let sampled = deterministic_sample_indices(10_000, 512);
+        assert_eq!(sampled.len(), 512);
+        assert_eq!(sampled[0], 0);
+        assert!(*sampled.last().unwrap() < 10_000);
+        assert!(sampled.windows(2).all(|w| w[0] < w[1]));
     }
 }

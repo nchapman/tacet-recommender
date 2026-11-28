@@ -40,7 +40,8 @@ impl EntityIndex {
             return;
         };
         let title_len_clamped = title_bytes.len().min(200);
-        self.arena.extend_from_slice(&title_bytes[..title_len_clamped]);
+        self.arena
+            .extend_from_slice(&title_bytes[..title_len_clamped]);
         if let Some(extra) = extra_folded {
             let eb = extra.as_bytes();
             if !eb.is_empty() {
@@ -64,7 +65,8 @@ impl EntityIndex {
     }
 
     fn finalize(&mut self) {
-        self.entries.sort_unstable_by_key(|a| std::cmp::Reverse(a.pop));
+        self.entries
+            .sort_unstable_by_key(|a| std::cmp::Reverse(a.pop));
         self.arena.shrink_to_fit();
         self.entries.shrink_to_fit();
     }
@@ -281,7 +283,13 @@ impl SearchIndex {
                 let primary_artist = artist_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-                    .and_then(|mut v| if v.is_empty() { None } else { Some(v.swap_remove(0)) })
+                    .and_then(|mut v| {
+                        if v.is_empty() {
+                            None
+                        } else {
+                            Some(v.swap_remove(0))
+                        }
+                    })
                     .unwrap_or_default();
                 let raw_pop = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
                 let acclaim = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0) as f32;
@@ -304,7 +312,11 @@ impl SearchIndex {
                 }
             }
             for ((tf, af), (idx, _, rank)) in seen_best {
-                let extra = if af.is_empty() { None } else { Some(af.as_str()) };
+                let extra = if af.is_empty() {
+                    None
+                } else {
+                    Some(af.as_str())
+                };
                 recordings.push(idx, &tf, extra, rank);
             }
         }
