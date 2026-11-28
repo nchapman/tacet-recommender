@@ -30,15 +30,16 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2
 |---|---:|---:|---:|---:|---:|---|
 | **`v8.2-full`** | `3.25 GB` | `~2.4 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `B1+RHT` HNSW + `int8` |
 | **`v8.2-lite`** | `1.01 GB` | `~1.4 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `B1+RHT` HNSW + `NF4+RHT` |
+| **`v8.2-mini`** | `433 MB` | `~780 MB` | `100,000` | `50,000` (`50,000`) | `60,000` | `B1+RHT` HNSW + `NF4+RHT` |
 
 ### Measured HTTP Latency (Apple Silicon CPU, single binary)
 
-| Endpoint | `v8.2-full` | `v8.2-lite` |
-|---|---:|---:|
-| `GET /v1/similar/artists` | `5.3 ms` | `5.5 ms` |
-| `POST /v1/recommend/tracks` (artist/track seeds) | `1.7 ms` | `1.6 ms` |
-| `POST /v1/recommend/tracks` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` |
-| `POST /v1/recommend/tracks` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` |
+| Endpoint | `v8.2-full` | `v8.2-lite` | `v8.2-mini` |
+|---|---:|---:|---:|
+| `GET /v1/similar/artists` | `5.3 ms` | `5.5 ms` | `5.2 ms` |
+| `POST /v1/recommend/tracks` (artist/track seeds) | `1.7 ms` | `1.6 ms` | `1.4 ms` |
+| `POST /v1/recommend/tracks` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` | `16.8 ms` |
+| `POST /v1/recommend/tracks` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` | `16.4 ms` |
 
 ---
 
@@ -47,10 +48,13 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2
 ### 1. Download a bundle
 
 ```bash
-# Downloads v8.2-lite (~1.0 GB) into ./bundles/v8.2-lite
+# Downloads v8.2-mini (~433 MB, fits in 1 GB RAM) into ./bundles/v8.2-mini
+./scripts/download-bundle.sh mini
+
+# Or v8.2-lite (~1.01 GB, default)
 ./scripts/download-bundle.sh lite
 
-# Or download v8.2-full (~3.25 GB) into ./bundles/v8.2-full
+# Or v8.2-full (~3.25 GB, full 1.68M catalog)
 ./scripts/download-bundle.sh full
 ```
 

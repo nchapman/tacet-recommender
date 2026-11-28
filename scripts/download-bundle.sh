@@ -2,7 +2,7 @@
 # Download a prebuilt Tacet Recommender v8.2 bundle from Hugging Face.
 #
 # Usage:
-#   ./scripts/download-bundle.sh [lite|full] [dest_dir]
+#   ./scripts/download-bundle.sh [mini|lite|full] [dest_dir]
 #
 # Environment variables:
 #   TACET_HF_REPO  Hugging Face repo id (default: nchapman/tacet-recommender-v8.2)
@@ -13,6 +13,10 @@ VARIANT="${1:-lite}"
 REPO="${TACET_HF_REPO:-nchapman/tacet-recommender-v8.2}"
 
 case "$VARIANT" in
+  mini)
+    SUBDIR="v8.2-mini"
+    DEFAULT_DEST="./bundles/v8.2-mini"
+    ;;
   lite)
     SUBDIR="v8.2-lite"
     DEFAULT_DEST="./bundles/v8.2-lite"
@@ -26,7 +30,7 @@ case "$VARIANT" in
     exit 0
     ;;
   *)
-    echo "Unknown bundle variant: '$VARIANT' (expected 'lite' or 'full')" >&2
+    echo "Unknown bundle variant: '$VARIANT' (expected 'mini', 'lite', or 'full')" >&2
     exit 1
     ;;
 esac
@@ -79,7 +83,7 @@ COMMON_FILES=(
   "model/acarec_meta.json"
 )
 
-if [ "$VARIANT" = "lite" ]; then
+if [ "$VARIANT" = "lite" ] || [ "$VARIANT" = "mini" ]; then
   VARIANT_FILES=(
     "model/track_embeddings_nf4.npy"
     "model/album_embeddings_nf4.npy"
