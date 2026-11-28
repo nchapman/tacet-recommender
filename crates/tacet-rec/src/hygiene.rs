@@ -196,3 +196,97 @@ pub fn musicology_overlap(
         (dot / (na.sqrt() * nb.sqrt())) as f32
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_ascii_and_norm_isrc() {
+        assert_eq!(fold_ascii("  Björk  "), "bjork");
+        assert_eq!(fold_ascii("Café Tacvba"), "cafe tacvba");
+        assert_eq!(norm_isrc(" us-rc1-76-07839 "), "USRC17607839");
+    }
+
+    #[test]
+    fn title_stem_and_edition_cleaning() {
+        let (stem, had_ed) = normalize_title_stem("Loveless (2012 Remaster)");
+        assert_eq!(stem, "loveless");
+        assert!(had_ed);
+
+        let (stem2, had_ed2) = normalize_title_stem("Time - Live at Pompeii");
+        assert_eq!(stem2, "time");
+        assert!(had_ed2);
+
+        let (stem3, had_ed3) = normalize_title_stem("Only Shallow");
+        assert_eq!(stem3, "only shallow");
+        assert!(!had_ed3);
+
+        assert_eq!(
+            clean_album_display_title("Souvlaki (Deluxe Edition)"),
+            "Souvlaki"
+        );
+    }
+
+    #[test]
+    fn live_non_music_placeholder_and_worship_detectors() {
+        assert!(is_live_variant("Paranoid Android (Live)"));
+        assert!(is_live_variant("Tiny Desk Concert"));
+        assert!(!is_live_variant("Live Forever"));
+
+        assert!(is_non_music_title("8 Hour Brown Noise for Sleep"));
+        assert!(is_non_music_title("Guided Meditation Vol. 1"));
+        assert!(!is_non_music_title("Only Shallow"));
+
+        assert!(is_placeholder_name("Various Artists"));
+        assert!(is_placeholder_name("   "));
+        assert!(!is_placeholder_name("Ichiko Aoba"));
+
+        assert!(has_worship_genres(&["contemporary worship".into()]));
+        assert!(!has_worship_genres(&["shoegaze".into(), "dream pop".into()]));
+
+        assert!(is_religious_mood(&["sunday church gospel".into()]));
+        assert!(!is_religious_mood(&["rainy tokyo jazz cafe".into()]));
+    }
+
+    #[test]
+    fn mood_decade_range_parsing() {
+        assert_eq!(
+            parse_mood_decade_range(&["90s shoegaze".into()]),
+            Some((1990, 1999))
+        );
+        assert_eq!(
+            parse_mood_decade_range(&["late 70s and early 80's funk".into()]),
+            Some((1970, 1989))
+        );
+        assert_eq!(
+            parse_mood_decade_range(&["2000s indie sleaze".into()]),
+            Some((2000, 2009))
+        );
+        assert_eq!(parse_mood_decade_range(&["warm analog dub".into()]), None);
+    }
+
+    #[test]
+    fn artist_graph_and_musicology_overlap() {
+        let dir = std::env::temp_dir().join(format!("tacet_hygiene_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("artist_graph.json");
+        std::fs::write(
+            &path,
+            r#"{"self_aliases":{"a1":["a2"]},"related_projects":{"a1":["b1"]}}"#,
+        )
+        .unwrap();
+        let rules = ArtistGraphRules::load(&path);
+        assert!(rules.is_self_alias("a1", "a1"));
+        assert!(rules.is_self_alias("a1", "a2"));
+        assert!(!rules.is_self_alias("a1", "b1"));
+        assert!(rules.is_related_project("a1", "b1"));
+        assert!(rules.same_family("a1", "b1"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let seed = HashMap::from([("prod:x".into(), 1.0), ("lbl:y".into(), 1.0)]);
+        let cand = HashMap::from([("prod:x".into(), 1.0), ("lbl:z".into(), 1.0)]);
+        let ov = musicology_overlap(&seed, Some(&cand));
+        assert!((ov - 0.5).abs() < 1e-5, "expected 0.5 overlap, got {ov}");
+    }
+}

@@ -2151,4 +2151,24 @@ mod tests {
             "multiple matched negative seeds should accumulate (one={p_one}, two={p_two})"
         );
     }
+
+    #[test]
+    fn mmr_demotes_near_duplicate_in_favor_of_diverse_candidate() {
+        let scores = vec![0.95, 0.94, 0.88];
+        // Item 0 and 1 are identical; item 2 is orthogonal
+        let embs = vec![
+            vec![1.0, 0.0, 0.0],
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+        ];
+        let (sel_no_div, _) = RecommenderEngine::mmr_select_indices(&scores, &embs, 0.0, 2);
+        assert_eq!(sel_no_div, vec![0, 1]);
+
+        let (sel_div, _) = RecommenderEngine::mmr_select_indices(&scores, &embs, 0.8, 2);
+        assert_eq!(
+            sel_div,
+            vec![0, 2],
+            "high diversity should pick orthogonal item 2 over duplicate item 1"
+        );
+    }
 }

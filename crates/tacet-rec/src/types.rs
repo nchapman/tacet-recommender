@@ -375,3 +375,61 @@ impl Default for ArtistRecommendOptions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_filters_matches_ranges_and_missing_features() {
+        let empty = AudioFilters::default();
+        assert!(!empty.is_active());
+        assert!(empty.matches(None));
+
+        let filter = AudioFilters {
+            min_tempo: Some(100.0),
+            max_tempo: Some(130.0),
+            min_energy: Some(0.5),
+            ..Default::default()
+        };
+        assert!(filter.is_active());
+        assert!(!filter.matches(None));
+
+        let ok = HashMap::from([("tempo".into(), 120.0), ("energy".into(), 0.7)]);
+        assert!(filter.matches(Some(&ok)));
+
+        let too_slow = HashMap::from([("tempo".into(), 80.0), ("energy".into(), 0.7)]);
+        assert!(!filter.matches(Some(&too_slow)));
+
+        let missing_energy = HashMap::from([("tempo".into(), 120.0)]);
+        assert!(!filter.matches(Some(&missing_energy)));
+    }
+
+    #[test]
+    fn wire_types_serialize_canonical_snake_case() {
+        let item = RecordingItem {
+            recording_mbid: "00000000-0000-0000-0000-000000000001".into(),
+            isrc: Some("USRC17607839".into()),
+            work_mbid: Some("00000000-0000-0000-0000-000000000002".into()),
+            title: "Test".into(),
+            artists: vec![ArtistRef {
+                artist_mbid: "00000000-0000-0000-0000-000000000003".into(),
+                name: "Artist".into(),
+            }],
+            release_group_mbid: Some("00000000-0000-0000-0000-000000000004".into()),
+            release_group_title: "Album".into(),
+            genres: vec!["shoegaze".into()],
+            audio_features: None,
+            score: 0.9,
+        };
+        let v = serde_json::to_value(&item).unwrap();
+        let obj = v.as_object().unwrap();
+        assert!(obj.contains_key("recording_mbid"));
+        assert!(obj.contains_key("release_group_mbid"));
+        assert!(obj.contains_key("work_mbid"));
+        assert!(obj.contains_key("isrc"));
+        for k in obj.keys() {
+            assert_eq!(k, &k.to_lowercase(), "unexpected camelCase key: {k}");
+        }
+    }
+}

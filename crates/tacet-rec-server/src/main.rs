@@ -712,3 +712,615 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+    use http_body_util::BodyExt;
+    use rusqlite::Connection;
+    use std::path::Path;
+    use tacet_rec::math::{l2_normalize_inplace, packbits_ge_zero, rht_forward};
+    use tower::ServiceExt;
+    use usearch::{Index, IndexOptions, MetricKind, ScalarKind, b1x8};
+
+    const REC_1: &str = "11111111-1111-1111-1111-111111111111";
+    const REC_2: &str = "22222222-2222-2222-2222-222222222222";
+    const REC_3: &str = "33333333-3333-3333-3333-333333333333";
+    const REC_4: &str = "44444444-4444-4444-4444-444444444444";
+    const RG_1: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    const RG_2: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2";
+    const RG_3: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa3";
+    const ART_1: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1";
+    const ART_2: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2";
+    const ART_3: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb3";
+
+    fn write_npy(path: &Path, descr: &str, shape: &[usize], raw: &[u8]) {
+        let shape_str = match shape.len() {
+            1 => format!("({},)", shape[0]),
+            2 => format!("({}, {})", shape[0], shape[1]),
+            _ => panic!("unsupported shape"),
+        };
+        let mut header = format!(
+            "{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}"
+        );
+        while (10 + header.len() + 1) % 64 != 0 {
+            header.push(' ');
+        }
+        header.push('\n');
+        let mut out = Vec::with_capacity(10 + header.len() + raw.len());
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(raw);
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn write_i8_table(model_dir: &Path, prefix: &str, rows: &[Vec<f32>]) {
+        let dim = rows[0].len();
+        let mut i8_bytes = Vec::with_capacity(rows.len() * dim);
+        let mut scales_bytes = Vec::with_capacity(rows.len() * 4);
+        for row in rows {
+            let max_abs = row.iter().map(|x| x.abs()).fold(0.0f32, f32::max).max(1e-8);
+            scales_bytes.extend_from_slice(&max_abs.to_le_bytes());
+            for &x in row {
+                let q = (x * 127.0 / max_abs).round().clamp(-127.0, 127.0) as i8;
+                i8_bytes.push(q as u8);
+            }
+        }
+        write_npy(
+            &model_dir.join(format!("{prefix}_embeddings_i8.npy")),
+            "|i1",
+            &[rows.len(), dim],
+            &i8_bytes,
+        );
+        write_npy(
+            &model_dir.join(format!("{prefix}_scales.npy")),
+            "<f4",
+            &[rows.len()],
+            &scales_bytes,
+        );
+    }
+
+    fn write_b1_index(path: &Path, rows: &[Vec<f32>], signs: &[f32]) {
+        let dim = rows[0].len();
+        let idx = Index::new(&IndexOptions {
+            dimensions: dim,
+            metric: MetricKind::Hamming,
+            quantization: ScalarKind::B1,
+            connectivity: 16,
+            expansion_add: 64,
+            expansion_search: 64,
+            multi: false,
+        })
+        .unwrap();
+        idx.reserve(rows.len()).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            let rot = rht_forward(row, signs);
+            let packed = packbits_ge_zero(&rot);
+            let b1_slice: &[b1x8] = unsafe {
+                std::slice::from_raw_parts(packed.as_ptr() as *const b1x8, packed.len())
+            };
+            idx.add(i as u64, b1_slice).unwrap();
+        }
+        idx.save(path.to_str().unwrap()).unwrap();
+    }
+
+    fn unit_vec(dim: usize, seed: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; dim];
+        for (j, slot) in v.iter_mut().enumerate() {
+            let x = ((seed * 31 + j * 17 + 5) % 97) as f32 - 48.0;
+            *slot = x / 48.0;
+        }
+        // Make seed 0 and 1 share a strong cluster; seed 2 & 3 distinct
+        v[seed % 4] += 3.5;
+        l2_normalize_inplace(&mut v);
+        v
+    }
+
+    fn build_synthetic_bundle(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "tacet_server_test_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let model = root.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+
+        let dim = 64usize;
+        let signs: Vec<f32> = (0..dim).map(|j| if j % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let mut signs_bytes = Vec::with_capacity(dim * 4);
+        for &s in &signs {
+            signs_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        write_npy(&model.join("rht_signs.npy"), "<f4", &[dim], &signs_bytes);
+
+        let track_vecs = vec![
+            unit_vec(dim, 0),
+            unit_vec(dim, 0), // near REC_1
+            unit_vec(dim, 2),
+            unit_vec(dim, 3),
+        ];
+        let album_vecs = vec![unit_vec(dim, 0), unit_vec(dim, 2), unit_vec(dim, 3)];
+        let artist_vecs = vec![unit_vec(dim, 0), unit_vec(dim, 2), unit_vec(dim, 3)];
+        let genre_vecs = vec![unit_vec(dim, 0), unit_vec(dim, 2)];
+
+        write_i8_table(&model, "track", &track_vecs);
+        write_i8_table(&model, "album", &album_vecs);
+        write_i8_table(&model, "artist", &artist_vecs);
+        let mut genre_bytes = Vec::with_capacity(genre_vecs.len() * dim * 4);
+        for g in &genre_vecs {
+            for &x in g {
+                genre_bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        write_npy(
+            &model.join("genre_embeddings.npy"),
+            "<f4",
+            &[genre_vecs.len(), dim],
+            &genre_bytes,
+        );
+
+        write_b1_index(&model.join("tracks_b1.usearch"), &track_vecs, &signs);
+        write_b1_index(&model.join("albums_lp_b1.usearch"), &album_vecs, &signs);
+        write_b1_index(&model.join("artists_b1.usearch"), &artist_vecs, &signs);
+
+        std::fs::write(
+            model.join("track_ids.json"),
+            serde_json::to_string(&[REC_1, REC_2, REC_3, REC_4]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            model.join("album_ids.json"),
+            serde_json::to_string(&[RG_1, RG_2, RG_3]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            model.join("album_lp_ids.json"),
+            serde_json::to_string(&[RG_1, RG_2, RG_3]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            model.join("artist_ids.json"),
+            serde_json::to_string(&[ART_1, ART_2, ART_3]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            model.join("genre_ids.json"),
+            serde_json::to_string(&["shoegaze", "jazz"]).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            model.join("artist_graph.json"),
+            r#"{"self_aliases":{},"related_projects":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            model.join("model_meta.json"),
+            r#"{"model_version":"v8.2-test","storage_format":"sqlite+b1_rht+i8"}"#,
+        )
+        .unwrap();
+
+        let conn = Connection::open(model.join("metadata.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tracks (
+                track_id TEXT PRIMARY KEY,
+                title TEXT,
+                artist_ids TEXT,
+                artist_names TEXT,
+                album_id TEXT,
+                album_title TEXT,
+                isrc TEXT,
+                genres TEXT,
+                popularity INTEGER,
+                audio_features TEXT,
+                work_id TEXT,
+                acclaim REAL
+            );
+            CREATE TABLE albums (album_id TEXT PRIMARY KEY, meta_json TEXT);
+            CREATE TABLE artists (artist_id TEXT PRIMARY KEY, meta_json TEXT);
+            CREATE TABLE aliases (ns TEXT, external_id TEXT, canonical_id TEXT, PRIMARY KEY (ns, external_id));
+            CREATE TABLE artist_names (name_key TEXT PRIMARY KEY, artist_id TEXT);
+            CREATE TABLE artist_top_tracks (artist_id TEXT PRIMARY KEY, tracks_json TEXT);
+            CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);",
+        )
+        .unwrap();
+
+        let track_rows = [
+            (
+                REC_1,
+                "When You Sleep",
+                format!(r#"["{ART_1}"]"#),
+                r#"["My Bloody Valentine"]"#,
+                RG_1,
+                "Loveless",
+                "GB01A9100001",
+                r#"["shoegaze"]"#,
+                75,
+                r#"{"tempo":118.0,"energy":0.82,"valence":0.55}"#,
+                0.8,
+            ),
+            (
+                REC_2,
+                "Alison",
+                format!(r#"["{ART_2}"]"#),
+                r#"["Slowdive"]"#,
+                RG_2,
+                "Souvlaki",
+                "GB01A9300002",
+                r#"["shoegaze"]"#,
+                72,
+                r#"{"tempo":102.0,"energy":0.64,"valence":0.42}"#,
+                0.9,
+            ),
+            (
+                REC_3,
+                "Scenery",
+                format!(r#"["{ART_3}"]"#),
+                r#"["Ryo Fukui"]"#,
+                RG_3,
+                "Scenery",
+                "JP01A7600003",
+                r#"["jazz"]"#,
+                65,
+                r#"{"tempo":68.0,"energy":0.18,"valence":0.22}"#,
+                0.7,
+            ),
+            (
+                REC_4,
+                "Early Summer",
+                format!(r#"["{ART_3}"]"#),
+                r#"["Ryo Fukui"]"#,
+                RG_3,
+                "Scenery",
+                "JP01A7600004",
+                r#"["jazz"]"#,
+                60,
+                r#"{"tempo":132.0,"energy":0.52,"valence":0.65}"#,
+                0.6,
+            ),
+        ];
+        for r in &track_rows {
+            conn.execute(
+                "INSERT INTO tracks VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11)",
+                rusqlite::params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO aliases VALUES ('track', ?1, ?2)",
+                rusqlite::params![r.6, r.0],
+            )
+            .unwrap();
+        }
+
+        let albums = [
+            (
+                RG_1,
+                serde_json::json!({
+                    "title": "Loveless",
+                    "artist": "My Bloody Valentine",
+                    "artist_ids": [ART_1],
+                    "album_type": "album",
+                    "total_tracks": 11,
+                    "release_year": 1991,
+                    "popularity": 78,
+                    "upc": "887830015998",
+                    "tags": ["shoegaze"]
+                }),
+                "887830015998",
+            ),
+            (
+                RG_2,
+                serde_json::json!({
+                    "title": "Souvlaki",
+                    "artist": "Slowdive",
+                    "artist_ids": [ART_2],
+                    "album_type": "album",
+                    "total_tracks": 10,
+                    "release_year": 1993,
+                    "popularity": 76,
+                    "upc": "888880730831",
+                    "tags": ["shoegaze"]
+                }),
+                "888880730831",
+            ),
+            (
+                RG_3,
+                serde_json::json!({
+                    "title": "Praise Hymns",
+                    "artist": "Ryo Fukui",
+                    "artist_ids": [ART_3],
+                    "album_type": "album",
+                    "total_tracks": 6,
+                    "release_year": 1976,
+                    "popularity": 68,
+                    "upc": "000000000003",
+                    "tags": ["contemporary worship"]
+                }),
+                "000000000003",
+            ),
+        ];
+        for (id, meta, upc) in &albums {
+            conn.execute(
+                "INSERT INTO albums VALUES (?1, ?2)",
+                rusqlite::params![id, meta.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO aliases VALUES ('album', ?1, ?2)",
+                rusqlite::params![upc, id],
+            )
+            .unwrap();
+        }
+
+        let artists = [
+            (ART_1, "My Bloody Valentine", "my bloody valentine", &["shoegaze"][..], 500_000i64),
+            (ART_2, "Slowdive", "slowdive", &["shoegaze"][..], 450_000i64),
+            (ART_3, "Ryo Fukui", "ryo fukui", &["jazz"][..], 200_000i64),
+        ];
+        for (id, name, key, genres, followers) in &artists {
+            let meta = serde_json::json!({
+                "name": name,
+                "genres": genres,
+                "followers_total": followers,
+                "popularity": 70,
+                "primary_track_count": 20
+            });
+            conn.execute(
+                "INSERT INTO artists VALUES (?1, ?2)",
+                rusqlite::params![id, meta.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artist_names VALUES (?1, ?2)",
+                rusqlite::params![key, id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO kv VALUES ('genre_counts', '{\"shoegaze\": 2, \"jazz\": 2}')",
+            [],
+        )
+        .unwrap();
+
+        root
+    }
+
+    async fn send_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+        api_key: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+        let mut req_builder = Request::builder().method(method).uri(uri);
+        if let Some(k) = api_key {
+            req_builder = req_builder.header("x-api-key", k);
+        }
+        let req = match body {
+            Some(v) => req_builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => req_builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
+        (status, headers, json)
+    }
+
+    #[tokio::test]
+    async fn http_endpoints_auth_ui_and_validation() {
+        let bundle_dir = build_synthetic_bundle("http_all");
+        let engine = Arc::new(RecommenderEngine::load(&bundle_dir).unwrap());
+
+        // 1) Auth-enabled router WITH --ui
+        let app = build_router(
+            AppState {
+                engine: engine.clone(),
+                api_key: Some(Arc::new("secret-key".into())),
+            },
+            true,
+        );
+
+        // /health and /ready bypass API key and attach Server-Timing
+        let (st, hdrs, health_json) = send_json(&app, Method::GET, "/health", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(hdrs.contains_key("server-timing"));
+        assert_eq!(health_json["auth_enabled"], true);
+        assert_eq!(health_json["bundle"]["recordings"], 4);
+
+        let (st, _, _) = send_json(&app, Method::GET, "/ready", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // UI route / bypasses API key and serves HTML; unknown /v1/* still returns 404 (not SPA index.html)
+        let (st, hdrs, _) = send_json(&app, Method::GET, "/", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            hdrs.get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("text/html")
+        );
+        let (st, _, _) =
+            send_json(&app, Method::GET, "/v1/does-not-exist", None, Some("secret-key")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // /v1/* enforces API key (missing or wrong -> 401; X-API-Key or Bearer -> 200)
+        let (st, _, _) = send_json(&app, Method::GET, "/v1/genres", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _, _) = send_json(&app, Method::GET, "/v1/genres", None, Some("wrong")).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _, genres_json) =
+            send_json(&app, Method::GET, "/v1/genres", None, Some("secret-key")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(genres_json["genres"].as_array().unwrap().len(), 2);
+
+        // Authorization: Bearer also works
+        let bearer_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/genres")
+            .header(header::AUTHORIZATION, "Bearer secret-key")
+            .body(Body::empty())
+            .unwrap();
+        let bearer_resp = app.clone().oneshot(bearer_req).await.unwrap();
+        assert_eq!(bearer_resp.status(), StatusCode::OK);
+
+        // POST /v1/resolve (ISRC, UPC, artist name, genre, missing)
+        let (st, _, res_json) = send_json(
+            &app,
+            Method::POST,
+            "/v1/resolve",
+            Some(serde_json::json!({
+                "queries": [
+                    {"type": "recording", "value": "GB01A9100001"},
+                    {"type": "release_group", "value": "888880730831"},
+                    {"type": "artist", "value": "Slowdive"},
+                    {"type": "genre", "value": "shoegaze"},
+                    {"type": "artist", "value": "Nonexistent Band"}
+                ]
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let results = res_json["results"].as_array().unwrap();
+        assert_eq!(results[0]["canonical_mbid"], REC_1);
+        assert_eq!(results[1]["canonical_mbid"], RG_2);
+        assert_eq!(results[2]["canonical_mbid"], ART_2);
+        assert_eq!(results[3]["resolved"], true);
+        assert_eq!(results[4]["resolved"], false);
+
+        // GET /v1/similar/recordings + 404 on unknown
+        let (st, _, sim_json) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/similar/recordings?id={REC_1}&limit=3"),
+            None,
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(sim_json["recordings"][0]["recording_mbid"], REC_2);
+
+        let (st, _, unk_json) = send_json(
+            &app,
+            Method::GET,
+            "/v1/similar/recordings?id=not-a-real-id",
+            None,
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(unk_json["recordings"].as_array().unwrap().is_empty());
+        assert_eq!(unk_json["unresolved_seeds"].as_array().unwrap().len(), 1);
+
+        // POST /v1/recommend/recordings with audio_filters + negative steering
+        let (st, _, rec_json) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/recordings",
+            Some(serde_json::json!({
+                "artists": [{"value": "My Bloody Valentine", "weight": 1.0}],
+                "genres": [{"value": "jazz", "weight": -1.0}],
+                "audio_filters": {"min_tempo": 95.0, "max_tempo": 125.0},
+                "limit": 5
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let recs = rec_json["recordings"].as_array().unwrap();
+        assert!(!recs.is_empty());
+        for r in recs {
+            let tempo = r["audio_features"]["tempo"].as_f64().unwrap();
+            assert!((95.0..=125.0).contains(&tempo));
+        }
+
+        // POST /v1/recommend/release-groups: era filtering (excludes 1976 RG_3) + 400 on inverted range
+        let (st, _, rg_json) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/release-groups",
+            Some(serde_json::json!({
+                "genres": [{"value": "shoegaze", "weight": 1.0}],
+                "release_year_min": 1990,
+                "release_year_max": 1995,
+                "limit": 10
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rgs = rg_json["release_groups"].as_array().unwrap();
+        assert!(!rgs.is_empty());
+        assert!(
+            rgs.iter().all(|rg| rg["release_group_mbid"] != RG_3),
+            "1976 release group RG_3 should be excluded by 1990..1995 filter"
+        );
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/release-groups",
+            Some(serde_json::json!({
+                "genres": [{"value": "shoegaze", "weight": 1.0}],
+                "release_year_min": 2005,
+                "release_year_max": 1995
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // POST /v1/recommend/artists & /v1/recommend/next
+        let (st, _, art_json) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/artists",
+            Some(serde_json::json!({
+                "artists": [{"value": "My Bloody Valentine", "weight": 1.0}],
+                "limit": 5
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!art_json["artists"].as_array().unwrap().is_empty());
+
+        let (st, _, next_json) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/next",
+            Some(serde_json::json!({
+                "recent_recordings": [REC_1],
+                "skipped_recordings": [REC_3],
+                "limit": 5
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!next_json["recordings"].as_array().unwrap().is_empty());
+
+        // 2) Router with --ui disabled returns 404 on /
+        let api_only = build_router(
+            AppState {
+                engine,
+                api_key: None,
+            },
+            false,
+        );
+        let (st, _, _) = send_json(&api_only, Method::GET, "/", None, None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&bundle_dir);
+    }
+}

@@ -322,3 +322,140 @@ impl Float32Table {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::LLOYD_MAX_4BIT;
+
+    fn write_npy(path: &Path, descr: &str, shape: &[usize], raw: &[u8]) {
+        let shape_str = match shape.len() {
+            1 => format!("({},)", shape[0]),
+            2 => format!("({}, {})", shape[0], shape[1]),
+            _ => panic!("unsupported shape"),
+        };
+        let mut header = format!(
+            "{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}"
+        );
+        // Align (10 + header_len) to 64 bytes
+        while (10 + header.len() + 1) % 64 != 0 {
+            header.push(' ');
+        }
+        header.push('\n');
+        let mut out = Vec::with_capacity(10 + header.len() + raw.len());
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(raw);
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn make_unit_rows(n: usize, dim: usize) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|i| {
+                let mut v: Vec<f32> = (0..dim)
+                    .map(|j| (((i * 37 + j * 13 + 7) % 97) as f32 - 48.0) / 48.0)
+                    .collect();
+                l2_normalize_inplace(&mut v);
+                v
+            })
+            .collect()
+    }
+
+    #[test]
+    fn int8_and_nf4_dot_subset_multi_match_dot_subset_and_exact_cosine() {
+        let dim = 64usize;
+        let rows = make_unit_rows(6, dim);
+        let q1 = rows[0].clone();
+        let q2 = rows[3].clone();
+        let idxs = vec![0, 2, 3, 5];
+
+        let dir = std::env::temp_dir().join(format!("tacet_emb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Int8 table
+        let mut i8_bytes = Vec::with_capacity(rows.len() * dim);
+        let mut scales_bytes = Vec::with_capacity(rows.len() * 4);
+        for row in &rows {
+            let max_abs = row.iter().map(|x| x.abs()).fold(0.0f32, f32::max).max(1e-8);
+            scales_bytes.extend_from_slice(&max_abs.to_le_bytes());
+            for &x in row {
+                let q = (x * 127.0 / max_abs).round().clamp(-127.0, 127.0) as i8;
+                i8_bytes.push(q as u8);
+            }
+        }
+        write_npy(&dir.join("t_embeddings_i8.npy"), "|i1", &[rows.len(), dim], &i8_bytes);
+        write_npy(&dir.join("t_scales.npy"), "<f4", &[rows.len()], &scales_bytes);
+
+        let i8_tbl = EmbeddingTable::load(&dir, "t", None).unwrap();
+        let single1 = i8_tbl.dot_subset(&idxs, &q1);
+        let single2 = i8_tbl.dot_subset(&idxs, &q2);
+        let multi = i8_tbl.dot_subset_multi(&idxs, &[q1.as_slice(), q2.as_slice()]);
+        for (a, b) in single1.iter().zip(multi[0].iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        for (a, b) in single2.iter().zip(multi[1].iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        for (&idx, &got) in idxs.iter().zip(single1.iter()) {
+            let exact = dot_f32(&rows[idx], &q1);
+            assert!(
+                (got - exact).abs() < 0.02,
+                "i8 drift too large: got={got}, exact={exact}"
+            );
+        }
+
+        // 2) NF4 + RHT table
+        let signs: Vec<f32> = (0..dim).map(|j| if j % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let inv_sqrt_d = 1.0 / (dim as f32).sqrt();
+        let mut nf4_bytes = Vec::with_capacity(rows.len() * (dim / 2));
+        for row in &rows {
+            let rot = rht_forward(row, &signs);
+            let mut nibbles = Vec::with_capacity(dim);
+            for &val in &rot {
+                let z = val / inv_sqrt_d;
+                let best = (0..16usize)
+                    .min_by(|&a, &b| {
+                        (LLOYD_MAX_4BIT[a] - z)
+                            .abs()
+                            .total_cmp(&(LLOYD_MAX_4BIT[b] - z).abs())
+                    })
+                    .unwrap() as u8;
+                nibbles.push(best);
+            }
+            for pair in nibbles.as_chunks::<2>().0 {
+                nf4_bytes.push(((pair[0] & 0x0f) << 4) | (pair[1] & 0x0f));
+            }
+        }
+        write_npy(
+            &dir.join("n_embeddings_nf4.npy"),
+            "|u1",
+            &[rows.len(), dim / 2],
+            &nf4_bytes,
+        );
+        let nf4_tbl = EmbeddingTable::load(&dir, "n", Some(&signs)).unwrap();
+        let nf4_s1 = nf4_tbl.dot_subset(&idxs, &q1);
+        let nf4_s2 = nf4_tbl.dot_subset(&idxs, &q2);
+        let nf4_multi = nf4_tbl.dot_subset_multi(&idxs, &[q1.as_slice(), q2.as_slice()]);
+        for (a, b) in nf4_s1.iter().zip(nf4_multi[0].iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        for (a, b) in nf4_s2.iter().zip(nf4_multi[1].iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        for (&idx, &got) in idxs.iter().zip(nf4_s1.iter()) {
+            let exact = dot_f32(&rows[idx], &q1);
+            assert!(
+                (got - exact).abs() < 0.08,
+                "nf4 drift too large: got={got}, exact={exact}"
+            );
+        }
+        let recon = nf4_tbl.get_rows(&[0]);
+        assert!(dot_f32(&recon[0], &rows[0]) > 0.95);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
