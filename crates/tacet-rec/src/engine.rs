@@ -358,6 +358,24 @@ impl RecommenderEngine {
         {
             return Some(c);
         }
+        // Normalized UPC/barcode lookup (digits-only, plus stripped leading zeros)
+        let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 8 {
+            if digits != trimmed
+                && let Some(c) = self.metadata.resolve_alias("album", &digits)
+                && self.album_ids.contains(&c)
+            {
+                return Some(c);
+            }
+            let no_lead = digits.trim_start_matches('0');
+            if !no_lead.is_empty()
+                && no_lead != digits
+                && let Some(c) = self.metadata.resolve_alias("album", no_lead)
+                && self.album_ids.contains(&c)
+            {
+                return Some(c);
+            }
+        }
         None
     }
 
@@ -1255,6 +1273,7 @@ impl RecommenderEngine {
             selected.push(TrackItem {
                 track_id: tm.track_id.clone(),
                 isrc: tm.isrc.clone(),
+                work_id: tm.work_id.clone(),
                 title: tm.title.clone(),
                 artists,
                 album_id: tm.album_id.clone(),
@@ -1647,6 +1666,7 @@ impl RecommenderEngine {
                 };
                 out.push(AlbumItem {
                     album_id: aid.clone(),
+                    upc: am.upc.clone(),
                     title: display_title,
                     artist: am.artist.clone(),
                     artist_ids: am.artist_ids.clone(),

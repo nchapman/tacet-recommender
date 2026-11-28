@@ -170,6 +170,8 @@ pub struct ArtistRef {
 pub struct TrackItem {
     pub track_id: String,
     pub isrc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
     pub title: String,
     pub artists: Vec<ArtistRef>,
     pub album_id: Option<String>,
@@ -183,6 +185,7 @@ pub struct TrackItem {
 #[serde(rename_all = "camelCase")]
 pub struct AlbumItem {
     pub album_id: String,
+    pub upc: Option<String>,
     pub title: String,
     pub artist: String,
     pub artist_ids: Vec<String>,

@@ -36,6 +36,7 @@ pub struct AlbumMeta {
     pub release_year: Option<i32>,
     pub popularity: Option<i64>,
     pub label: Option<String>,
+    pub upc: Option<String>,
     pub cohesion: Option<f64>,
     pub canonical_album_id: Option<String>,
     pub acclaim: Option<f64>,
