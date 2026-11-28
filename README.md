@@ -85,7 +85,7 @@ cargo build --release -p tacet-rec-server
   --low-memory
 ```
 
-*(Also configurable via `TACET_UI=1` and `TACET_LOW_MEMORY=1` in Docker or systemd.)*
+*(Also configurable via `TACET_UI=true` and `TACET_LOW_MEMORY=true` in Docker or systemd.)*
 
 Or with Docker:
 
