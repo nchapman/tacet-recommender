@@ -103,7 +103,7 @@ impl EntityIndex {
             }
 
             let title = &hay[..e.title_len as usize];
-            let mut score = (e.pop as i32) * 3;
+            let mut score = (e.pop as i32) * 2;
             if title == q_bytes {
                 score += 1200;
             } else if title.starts_with(q_bytes) {
@@ -158,6 +158,27 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+#[inline]
+fn artist_rank_u8(pop: i64, followers: i64) -> u8 {
+    let p = pop.clamp(0, 100) as f32;
+    let f = ((followers.max(0) as f64) + 1.0).ln() as f32;
+    (p * 1.4 + f * 6.0).clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn release_group_rank_u8(pop: i64, acclaim: f32, artist_rank: u8) -> u8 {
+    let p = pop.clamp(0, 100) as f32;
+    let a = acclaim.clamp(0.0, 1.0);
+    (p * 1.15 + a * 70.0 + (artist_rank as f32) * 0.30).clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn recording_rank_u8(pop: i64, acclaim: f32) -> u8 {
+    let p = ((pop.max(0) as f64) + 1.0).ln() as f32;
+    let a = acclaim.clamp(0.0, 1.0);
+    (p * 17.5 + a * 45.0).clamp(0.0, 255.0) as u8
+}
+
 /// Complete in-memory search index for all three catalog entity types.
 pub struct SearchIndex {
     artists: EntityIndex,
@@ -178,12 +199,14 @@ impl SearchIndex {
         )?;
         conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -16384;")?;
 
-        // 1) Artists
+        // 1) Artists (also record artist_id -> rank for release-group tie-breaking)
         let mut artists = EntityIndex::default();
+        let mut artist_rank_by_id: HashMap<String, u8> = HashMap::new();
         {
             let mut stmt = conn.prepare(
                 "SELECT artist_id, json_extract(meta_json, '$.name'), \
-                 COALESCE(json_extract(meta_json, '$.popularity'), 0) FROM artists",
+                 COALESCE(json_extract(meta_json, '$.popularity'), 0), \
+                 COALESCE(json_extract(meta_json, '$.followers_total'), 0) FROM artists",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -194,19 +217,24 @@ impl SearchIndex {
                 let name: Option<String> = row.get(1)?;
                 let Some(name) = name else { continue };
                 let pop: i64 = row.get::<_, Option<i64>>(2)?.unwrap_or(0);
+                let followers: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+                let rank = artist_rank_u8(pop, followers);
                 let folded = fold_ascii(&name);
-                artists.push(idx as u32, &folded, None, pop.clamp(0, 100) as u8);
+                artists.push(idx as u32, &folded, None, rank);
+                artist_rank_by_id.insert(id, rank);
             }
         }
         artists.finalize();
 
-        // 2) Release groups (albums)
+        // 2) Release groups (albums): combine popularity, acclaim, and primary artist rank
         let mut release_groups = EntityIndex::default();
         {
             let mut stmt = conn.prepare(
                 "SELECT album_id, json_extract(meta_json, '$.title'), \
                  json_extract(meta_json, '$.artist'), \
-                 COALESCE(json_extract(meta_json, '$.popularity'), 0) FROM albums",
+                 COALESCE(json_extract(meta_json, '$.popularity'), 0), \
+                 COALESCE(json_extract(meta_json, '$.acclaim'), 0.0), \
+                 json_extract(meta_json, '$.artist_ids[0]') FROM albums",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -218,22 +246,30 @@ impl SearchIndex {
                 let Some(title) = title else { continue };
                 let artist: Option<String> = row.get(2)?;
                 let pop: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+                let acclaim: f32 = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0) as f32;
+                let primary_aid: Option<String> = row.get(5)?;
+                let a_rank = primary_aid
+                    .as_deref()
+                    .and_then(|aid| artist_rank_by_id.get(aid).copied())
+                    .unwrap_or(0);
+                let rank = release_group_rank_u8(pop, acclaim, a_rank);
                 let tf = fold_ascii(&title);
                 let af = artist.as_deref().map(fold_ascii);
-                release_groups.push(idx as u32, &tf, af.as_deref(), pop.clamp(0, 100) as u8);
+                release_groups.push(idx as u32, &tf, af.as_deref(), rank);
             }
         }
         release_groups.finalize();
 
-        // 3) Recordings (tracks) — deduplicate identical (folded_title, folded_primary_artist)
-        // keeping the highest-popularity recording so autocomplete stays crisp.
+        // 3) Recordings (tracks): deduplicate identical (folded_title, folded_primary_artist)
+        // keeping the highest raw popularity, and rank with log-scaled popularity + acclaim.
         let mut recordings = EntityIndex::default();
         {
             let mut stmt = conn.prepare(
-                "SELECT track_id, title, artist_names, COALESCE(popularity, 0) FROM tracks",
+                "SELECT track_id, title, artist_names, COALESCE(popularity, 0), \
+                 COALESCE(acclaim, 0.0) FROM tracks",
             )?;
             let mut rows = stmt.query([])?;
-            let mut seen_best: HashMap<(String, String), (u32, u8)> = HashMap::new();
+            let mut seen_best: HashMap<(String, String), (u32, i64, u8)> = HashMap::new();
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
                 let Some(idx) = track_ids.get_index(&id) else {
@@ -247,7 +283,9 @@ impl SearchIndex {
                     .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
                     .and_then(|mut v| if v.is_empty() { None } else { Some(v.swap_remove(0)) })
                     .unwrap_or_default();
-                let pop = row.get::<_, Option<i64>>(3)?.unwrap_or(0).clamp(0, 100) as u8;
+                let raw_pop = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+                let acclaim = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0) as f32;
+                let rank = recording_rank_u8(raw_pop, acclaim);
                 let tf = fold_ascii(&title);
                 if tf.is_empty() {
                     continue;
@@ -256,18 +294,18 @@ impl SearchIndex {
                 let key = (tf, af);
                 match seen_best.get_mut(&key) {
                     Some(prev) => {
-                        if pop > prev.1 {
-                            *prev = (idx as u32, pop);
+                        if raw_pop > prev.1 {
+                            *prev = (idx as u32, raw_pop, rank);
                         }
                     }
                     None => {
-                        seen_best.insert(key, (idx as u32, pop));
+                        seen_best.insert(key, (idx as u32, raw_pop, rank));
                     }
                 }
             }
-            for ((tf, af), (idx, pop)) in seen_best {
+            for ((tf, af), (idx, _, rank)) in seen_best {
                 let extra = if af.is_empty() { None } else { Some(af.as_str()) };
-                recordings.push(idx, &tf, extra, pop);
+                recordings.push(idx, &tf, extra, rank);
             }
         }
         recordings.finalize();
@@ -324,5 +362,19 @@ mod tests {
 
         // Single-char query returns empty
         assert!(idx.search("l", 5).is_empty());
+    }
+
+    #[test]
+    fn rank_scaling_separates_canonical_works_from_covers() {
+        // Log-scaled recording popularity separates 11,673 vs 112 (no saturation at 100)
+        assert!(recording_rank_u8(11_673, 0.8) > recording_rank_u8(112, 0.0) + 60);
+
+        // Acclaim + artist rank lifts canonical classic (MBV Loveless) over higher-pop tribute
+        let mbv_artist = artist_rank_u8(65, 1_200_000);
+        let cover_artist = artist_rank_u8(30, 5_000);
+        assert!(
+            release_group_rank_u8(56, 0.95, mbv_artist)
+                > release_group_rank_u8(73, 0.0, cover_artist)
+        );
     }
 }
