@@ -667,20 +667,18 @@ impl RecommenderEngine {
             mood_vec
         };
 
+        if !l2_normalize_inplace(&mut q) {
+            return None;
+        }
+
         if !neg.is_empty() {
-            for r in neg {
-                let w = r.weight.abs() * 0.25;
-                for (a, &b) in q.iter_mut().zip(r.vector.iter()) {
-                    *a -= w * b;
-                }
+            apply_orthogonal_negative_projection(&mut q, neg);
+            if !l2_normalize_inplace(&mut q) {
+                return None;
             }
         }
 
-        if l2_normalize_inplace(&mut q) {
-            Some(q)
-        } else {
-            None
-        }
+        Some(q)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -805,19 +803,13 @@ impl RecommenderEngine {
         };
 
         if !neg.is_empty() {
-            let max_neg_w = neg
-                .iter()
-                .map(|r| r.weight.abs())
-                .fold(0.0f32, f32::max)
-                .max(1e-8);
             for (i, sc) in scores.iter_mut().enumerate() {
-                let mut penalty = 0.0f32;
-                for (n_i, r) in neg.iter().enumerate() {
-                    let sim = all_dots[neg_start + n_i][i];
-                    let hinge = (sim - neg_tau).max(0.0);
-                    let w_scale = (r.weight.abs() / max_neg_w).min(1.5);
-                    penalty = penalty.max(neg_beta * w_scale * hinge);
-                }
+                let penalty = compute_negative_penalty(
+                    neg,
+                    |n_i| all_dots[neg_start + n_i][i],
+                    neg_beta,
+                    neg_tau,
+                );
                 *sc -= penalty;
             }
         }
@@ -881,6 +873,7 @@ impl RecommenderEngine {
     fn search_ann(
         &self,
         q_vec: &[f32],
+        pos: &[ResolvedSeed],
         mat: &EmbeddingTable,
         ann: &BinaryHnswIndex,
         k: usize,
@@ -889,12 +882,30 @@ impl RecommenderEngine {
         if k_eff == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        let raw_idxs = ann.search_candidates(q_vec, k_eff)?;
+        let mut raw_idxs = ann.search_candidates(q_vec, k_eff)?;
+
+        // Multi-probe union for multi-seed queries: probe up to 4 highest-weighted
+        // positive seeds individually so distant modes enter the candidate pool for LSE.
+        if pos.len() > 1 {
+            let mut seen: HashSet<usize> = raw_idxs.iter().copied().collect();
+            let mut ranked_pos: Vec<usize> = (0..pos.len()).collect();
+            ranked_pos.sort_by(|&a, &b| pos[b].weight.total_cmp(&pos[a].weight));
+            let per_probe_k = (k_eff / 3).clamp(150, 600).min(mat.n_rows());
+            for &pi in ranked_pos.iter().take(4) {
+                for idx in ann.search_candidates(&pos[pi].vector, per_probe_k)? {
+                    if seen.insert(idx) {
+                        raw_idxs.push(idx);
+                    }
+                }
+            }
+        }
+
         let raw_scores = mat.dot_subset(&raw_idxs, q_vec);
-        let mut pairs: Vec<(usize, f32)> =
-            raw_idxs.into_iter().zip(raw_scores).collect();
+        let mut pairs: Vec<(usize, f32)> = raw_idxs.into_iter().zip(raw_scores).collect();
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(k_eff);
+        if pos.len() <= 1 {
+            pairs.truncate(k_eff);
+        }
         let (idxs, scores): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
         Ok((idxs, scores))
     }
@@ -1067,7 +1078,7 @@ impl RecommenderEngine {
         }
 
         let (cand_idxs, base_scores) =
-            self.search_ann(&q_vec, &self.track_emb, &self.track_ann, pool_k)?;
+            self.search_ann(&q_vec, &pos, &self.track_emb, &self.track_ann, pool_k)?;
         if cand_idxs.is_empty() {
             return Ok(RecordingRecommendationResponse {
                 model_version: self.model_version.clone(),
@@ -1097,7 +1108,7 @@ impl RecommenderEngine {
         for (j, &t_idx) in cand_idxs.iter().enumerate() {
             let tid = self.track_ids.get_id(t_idx);
             if let Some(tm) = self.metadata.get_track(&tid) {
-                if opts.novelty == 0.0 && tm.acclaim != 0.0 {
+                if tm.acclaim != 0.0 {
                     scores[j] += 0.025 * tm.acclaim;
                 }
                 if is_live_variant(&tm.title) {
@@ -1121,48 +1132,14 @@ impl RecommenderEngine {
             }
         }
 
-        let (order, eff_score_map): (Vec<usize>, HashMap<usize, f32>) =
-            if opts.diversity > 0.0 && !scores.is_empty() {
-                let mmr_limit = scores.len().min((opts.limit * 8).max(250));
-                let pool_n = scores.len().min((mmr_limit * 2).max(500));
-                let mut all_pos: Vec<usize> = (0..scores.len()).collect();
-                all_pos.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-                all_pos.truncate(pool_n);
-                let sub_idxs: Vec<usize> = all_pos.iter().map(|&p| cand_idxs[p]).collect();
-                let sub_scores: Vec<f32> = all_pos.iter().map(|&p| scores[p]).collect();
-                let sub_embs = self.track_emb.get_rows(&sub_idxs);
-                let (sub_ord, sub_sc) =
-                    Self::mmr_select_indices(&sub_scores, &sub_embs, opts.diversity, mmr_limit);
-                let order_list: Vec<usize> = sub_ord.into_iter().map(|i| all_pos[i]).collect();
-                let map: HashMap<usize, f32> = order_list
-                    .iter()
-                    .copied()
-                    .zip(sub_sc)
-                    .collect();
-                let mut rest: Vec<usize> = (0..scores.len())
-                    .filter(|i| !map.contains_key(i))
-                    .collect();
-                rest.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-                let mut combined = order_list;
-                combined.extend(rest);
-                (combined, map)
-            } else {
-                let mut ord: Vec<usize> = (0..scores.len()).collect();
-                ord.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-                (ord, HashMap::new())
-            };
+        // Apply hard per-track filters BEFORE MMR so excluded, non-music, worship, or
+        // audio-filtered tracks never consume MMR slots or distort pairwise diversity.
+        let mut sorted_pos: Vec<usize> = (0..scores.len()).collect();
+        sorted_pos.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
 
-        let mut artist_counts: HashMap<String, usize> = HashMap::new();
-        let mut album_counts: HashMap<String, usize> = HashMap::new();
-        let mut recent_artists: VecDeque<HashSet<String>> = VecDeque::new();
-        let mut accepted_prim_aids: Vec<String> = Vec::new();
-        let mut related_project_slots = 0usize;
-        let mut selected: Vec<RecordingItem> = Vec::with_capacity(opts.limit);
-
-        for pos_i in order {
-            if selected.len() >= opts.limit {
-                break;
-            }
+        let filter_cap = (opts.limit * 16).max(500);
+        let mut valid_pos: Vec<usize> = Vec::with_capacity(sorted_pos.len().min(filter_cap));
+        for pos_i in sorted_pos {
             let t_idx = cand_idxs[pos_i];
             let tid = self.track_ids.get_id(t_idx);
             if excluded.contains(&tid) {
@@ -1184,6 +1161,49 @@ impl RecommenderEngine {
             {
                 continue;
             }
+            valid_pos.push(pos_i);
+            if valid_pos.len() >= filter_cap {
+                break;
+            }
+        }
+
+        let (order, eff_score_map): (Vec<usize>, HashMap<usize, f32>) =
+            if opts.diversity > 0.0 && !valid_pos.is_empty() {
+                let mmr_limit = valid_pos.len().min((opts.limit * 8).max(250));
+                let sub_idxs: Vec<usize> = valid_pos.iter().map(|&p| cand_idxs[p]).collect();
+                let sub_scores: Vec<f32> = valid_pos.iter().map(|&p| scores[p]).collect();
+                let sub_embs = self.track_emb.get_rows(&sub_idxs);
+                let (sub_ord, sub_sc) =
+                    Self::mmr_select_indices(&sub_scores, &sub_embs, opts.diversity, mmr_limit);
+                let order_list: Vec<usize> = sub_ord.into_iter().map(|i| valid_pos[i]).collect();
+                let map: HashMap<usize, f32> = order_list.iter().copied().zip(sub_sc).collect();
+                let mut combined = order_list;
+                for &p in &valid_pos {
+                    if !map.contains_key(&p) {
+                        combined.push(p);
+                    }
+                }
+                (combined, map)
+            } else {
+                (valid_pos, HashMap::new())
+            };
+
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        let mut album_counts: HashMap<String, usize> = HashMap::new();
+        let mut recent_artists: VecDeque<HashSet<String>> = VecDeque::new();
+        let mut accepted_prim_aids: Vec<String> = Vec::new();
+        let mut related_project_slots = 0usize;
+        let mut selected: Vec<RecordingItem> = Vec::with_capacity(opts.limit);
+
+        for pos_i in order {
+            if selected.len() >= opts.limit {
+                break;
+            }
+            let t_idx = cand_idxs[pos_i];
+            let tid = self.track_ids.get_id(t_idx);
+            let Some(tm) = self.metadata.get_track(&tid) else {
+                continue;
+            };
             if let Some(ref wid) = tm.work_id
                 && seen_work_ids.contains(wid)
             {
@@ -1445,7 +1465,20 @@ impl RecommenderEngine {
                 900
             }),
         );
-        let raw_lp_keys = self.album_lp_ann.search_candidates(&query, lp_k)?;
+        let mut raw_lp_keys = self.album_lp_ann.search_candidates(&query, lp_k)?;
+        if pos.len() > 1 {
+            let mut seen: HashSet<usize> = raw_lp_keys.iter().copied().collect();
+            let mut ranked_pos: Vec<usize> = (0..pos.len()).collect();
+            ranked_pos.sort_by(|&a, &b| pos[b].weight.total_cmp(&pos[a].weight));
+            let per_probe_k = (lp_k / 3).clamp(150, 600).min(self.album_lp_ids.len());
+            for &pi in ranked_pos.iter().take(4) {
+                for key in self.album_lp_ann.search_candidates(&pos[pi].vector, per_probe_k)? {
+                    if seen.insert(key) {
+                        raw_lp_keys.push(key);
+                    }
+                }
+            }
+        }
         let main_idxs: Vec<usize> = raw_lp_keys
             .into_iter()
             .filter_map(|k| self.album_lp_to_main_idx.get(k).copied().flatten())
@@ -1453,7 +1486,9 @@ impl RecommenderEngine {
         let raw_scores = self.album_emb.dot_subset(&main_idxs, &query);
         let mut pairs: Vec<(usize, f32)> = main_idxs.into_iter().zip(raw_scores).collect();
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        pairs.truncate(lp_k);
+        if pos.len() <= 1 {
+            pairs.truncate(lp_k);
+        }
         let (idxs, base_scores): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
 
         if idxs.is_empty() {
@@ -1559,7 +1594,9 @@ impl RecommenderEngine {
                     if studio_lp_mode && is_compilation_or_archival(&am.title) {
                         continue;
                     }
-                    if suppress_worship && has_worship_genres(&am.genres) {
+                    if suppress_worship
+                    && (has_worship_genres(&am.genres) || has_worship_genres(&am.tags))
+                {
                         continue;
                     }
                     if eff_min_pop > 0 && am.popularity.unwrap_or(0) < eff_min_pop {
@@ -1827,7 +1864,7 @@ impl RecommenderEngine {
             },
         );
         let (idxs, base_scores) =
-            self.search_ann(&query, &self.artist_emb, &self.artist_ann, cand_k)?;
+            self.search_ann(&query, &pos, &self.artist_emb, &self.artist_ann, cand_k)?;
         if idxs.is_empty() {
             return Ok(ArtistRecommendationResponse {
                 model_version: self.model_version.clone(),
@@ -2010,5 +2047,108 @@ impl RecommenderEngine {
             unresolved_seeds: unresolved,
             artists,
         })
+    }
+}
+
+/// Remove only the positive projection along each negative seed so strong negative
+/// weights or multiple skips never flip the query vector into an antipode.
+fn apply_orthogonal_negative_projection(q: &mut [f32], neg: &[ResolvedSeed]) {
+    for r in neg {
+        let proj: f32 = q.iter().zip(r.vector.iter()).map(|(&a, &b)| a * b).sum();
+        if proj > 0.0 {
+            let strength = (r.weight.abs() * 0.45).min(0.95);
+            let coeff = strength * proj;
+            for (a, &b) in q.iter_mut().zip(r.vector.iter()) {
+                *a -= coeff * b;
+            }
+        }
+    }
+}
+
+/// Compute bounded accumulated hinge penalty preserving absolute negative weight magnitude.
+fn compute_negative_penalty<F>(
+    neg: &[ResolvedSeed],
+    sim_at: F,
+    neg_beta: f32,
+    neg_tau: f32,
+) -> f32
+where
+    F: Fn(usize) -> f32,
+{
+    let mut penalty = 0.0f32;
+    for (n_i, r) in neg.iter().enumerate() {
+        let hinge = (sim_at(n_i) - neg_tau).max(0.0);
+        if hinge > 0.0 {
+            let w_scale = r.weight.abs().clamp(0.1, 2.5);
+            penalty += neg_beta * w_scale * hinge;
+        }
+    }
+    penalty.min(1.2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_seed(vec: Vec<f32>, weight: f32) -> ResolvedSeed {
+        let mut v = vec;
+        l2_normalize_inplace(&mut v);
+        ResolvedSeed {
+            vector: v,
+            weight,
+            basis: "recording".to_string(),
+            exclude_track_id: None,
+            resolved_entity_id: None,
+            seed_type: SeedType::Recording,
+            raw_value: String::new(),
+        }
+    }
+
+    #[test]
+    fn orthogonal_negative_projection_never_flips_to_antipode() {
+        let pos = vec![1.0, 0.0, 0.0, 0.0];
+        let mut q = pos.clone();
+        // Partially aligned negative seed with huge weight (-10.0)
+        let neg = vec![unit_seed(vec![0.8, 0.6, 0.0, 0.0], -10.0)];
+        apply_orthogonal_negative_projection(&mut q, &neg);
+        assert!(l2_normalize_inplace(&mut q));
+
+        let dot_pos: f32 = q.iter().zip(pos.iter()).map(|(&a, &b)| a * b).sum();
+        assert!(
+            dot_pos > 0.0,
+            "query flipped into antipode (dot_pos={dot_pos})"
+        );
+        let dot_neg: f32 = q
+            .iter()
+            .zip(neg[0].vector.iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        assert!(
+            dot_neg < 0.1,
+            "negative component should be strongly attenuated (dot_neg={dot_neg})"
+        );
+    }
+
+    #[test]
+    fn negative_penalty_preserves_weight_magnitude_and_accumulates() {
+        let weak = vec![unit_seed(vec![1.0, 0.0], -0.2)];
+        let strong = vec![unit_seed(vec![1.0, 0.0], -2.0)];
+        let p_weak = compute_negative_penalty(&weak, |_| 0.6, 0.55, 0.15);
+        let p_strong = compute_negative_penalty(&strong, |_| 0.6, 0.55, 0.15);
+        assert!(
+            p_strong > p_weak * 5.0,
+            "strong negative weight should penalize proportionally more (weak={p_weak}, strong={p_strong})"
+        );
+
+        let two = vec![
+            unit_seed(vec![1.0, 0.0], -1.0),
+            unit_seed(vec![0.0, 1.0], -1.0),
+        ];
+        let p_one = compute_negative_penalty(&two[..1], |_| 0.5, 0.55, 0.15);
+        let p_two = compute_negative_penalty(&two, |_| 0.5, 0.55, 0.15);
+        assert!(
+            p_two > p_one,
+            "multiple matched negative seeds should accumulate (one={p_one}, two={p_two})"
+        );
     }
 }
