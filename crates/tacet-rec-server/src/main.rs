@@ -14,8 +14,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 use tacet_rec::{
-    AlbumRecommendOptions, ArtistRecommendOptions, AudioFilters, ColdTrackSeed, RecError,
-    RecommenderEngine, ResolveQuery, SeedSpec, SeedType, TrackRecommendOptions, WeightedSeed,
+    AlbumRecommendOptions, ArtistRecommendOptions, AudioFilters, ColdTrackSeed, LoadOptions,
+    RecError, RecommenderEngine, ResolveQuery, SeedSpec, SeedType, TrackRecommendOptions,
+    WeightedSeed,
 };
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 
@@ -33,6 +34,10 @@ struct Args {
     /// Optional API key (checked via X-API-Key or Authorization: Bearer <key>)
     #[arg(long, env = "TACET_REC_API_KEY")]
     api_key: Option<String>,
+
+    /// Minimize RAM usage (lazy single-session ONNX without arenas, smaller caches, no SQLite mmap)
+    #[arg(long, env = "TACET_LOW_MEMORY", default_value_t = false)]
+    low_memory: bool,
 }
 
 #[derive(Clone)]
@@ -606,8 +611,17 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let t0 = Instant::now();
-    tracing::info!("Loading Tacet bundle from {} ...", args.bundle.display());
-    let engine = Arc::new(RecommenderEngine::load(&args.bundle)?);
+    tracing::info!(
+        "Loading Tacet bundle from {} (low_memory={}) ...",
+        args.bundle.display(),
+        args.low_memory
+    );
+    let engine = Arc::new(RecommenderEngine::load_with_options(
+        &args.bundle,
+        &LoadOptions {
+            low_memory: args.low_memory,
+        },
+    )?);
     let stats = engine.stats();
     tracing::info!(
         "Loaded {} ({}) in {:.2}s: tracks={} albums={} lps={} artists={} vibe={} acarec={}",

@@ -69,6 +69,7 @@ thread_local! {
 /// Thread-safe, read-only SQLite metadata store with bounded LRU caches.
 pub struct MetadataStore {
     db_path: PathBuf,
+    low_memory: bool,
     track_cache: Cache<String, Option<Arc<TrackMeta>>>,
     album_cache: Cache<String, Option<Arc<AlbumMeta>>>,
     artist_cache: Cache<String, Option<Arc<ArtistMeta>>>,
@@ -76,24 +77,35 @@ pub struct MetadataStore {
 
 impl MetadataStore {
     pub fn open(db_path: &Path) -> Result<Self> {
+        Self::open_with_options(db_path, false)
+    }
+
+    pub fn open_with_options(db_path: &Path, low_memory: bool) -> Result<Self> {
         let canonical = db_path.canonicalize().unwrap_or_else(|_| db_path.to_path_buf());
         // Verify we can open and query the database immediately.
-        let conn = open_readonly(&canonical)?;
+        let conn = open_readonly(&canonical, low_memory)?;
         let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+        let (trk_cap, alb_cap, art_cap) = if low_memory {
+            (512, 256, 256)
+        } else {
+            (16_384, 16_384, 16_384)
+        };
         Ok(Self {
             db_path: canonical,
-            track_cache: Cache::new(16_384),
-            album_cache: Cache::new(16_384),
-            artist_cache: Cache::new(16_384),
+            low_memory,
+            track_cache: Cache::new(trk_cap),
+            album_cache: Cache::new(alb_cap),
+            artist_cache: Cache::new(art_cap),
         })
     }
 
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let path = &self.db_path;
+        let low_mem = self.low_memory;
         let res = TL_CONNS.with(|cell| {
             let mut map = cell.borrow_mut();
             if !map.contains_key(path) {
-                let conn = open_readonly(path)?;
+                let conn = open_readonly(path, low_mem)?;
                 map.insert(path.clone(), conn);
             }
             let conn = map.get(path).expect("inserted");
@@ -244,13 +256,19 @@ impl MetadataStore {
     }
 }
 
-fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
+fn open_readonly(path: &Path, low_memory: bool) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.execute_batch(
-        "PRAGMA query_only = ON; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -32768;",
-    )?;
+    if low_memory {
+        conn.execute_batch(
+            "PRAGMA query_only = ON; PRAGMA mmap_size = 0; PRAGMA cache_size = -1024;",
+        )?;
+    } else {
+        conn.execute_batch(
+            "PRAGMA query_only = ON; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -32768;",
+        )?;
+    }
     Ok(conn)
 }

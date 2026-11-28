@@ -68,7 +68,17 @@ cargo build --release -p tacet-rec-server
 ./target/release/tacet-rec-server \
   --bundle ./bundles/v8.2-lite \
   --bind 0.0.0.0:8080
+
+# Low-memory mode for self-hosting (e.g. 512 MB RAM VPS / Raspberry Pi):
+# Boots in ~40 ms at ~120 MB RSS (~160 MB after track/artist queries);
+# ONNX Vibe & ACARec run on-demand and free their sessions immediately after use.
+./target/release/tacet-rec-server \
+  --bundle ./bundles/v8.2-mini \
+  --bind 0.0.0.0:8080 \
+  --low-memory
 ```
+
+*(Also configurable via `TACET_LOW_MEMORY=1` in Docker or systemd.)*
 
 Or with Docker:
 

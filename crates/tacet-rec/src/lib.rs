@@ -11,7 +11,7 @@ pub mod sqlite;
 pub mod types;
 pub mod vibe;
 
-pub use engine::RecommenderEngine;
+pub use engine::{LoadOptions, RecommenderEngine};
 pub use error::{RecError, Result};
 pub use types::*;
 

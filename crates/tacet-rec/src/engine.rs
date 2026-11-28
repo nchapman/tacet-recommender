@@ -75,9 +75,23 @@ pub struct RecommenderEngine {
     acarec: Option<OnnxAcaRecEncoder>,
 }
 
+/// Options controlling memory vs throughput tradeoffs when loading a bundle.
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Minimize RAM usage: lazy-load single ONNX sessions without memory-pattern arenas,
+    /// disable SQLite mmap, and use compact in-memory LRU caches.
+    pub low_memory: bool,
+}
+
 impl RecommenderEngine {
-    /// Load a compact `v8.2-full` / `v8.2-lite` bundle (accepts either bundle root or `model/` dir).
+    /// Load a compact `v8.2-full` / `v8.2-lite` / `v8.2-mini` bundle (accepts either bundle root or `model/` dir).
     pub fn load(bundle_path: &Path) -> Result<Self> {
+        Self::load_with_options(bundle_path, &LoadOptions::default())
+    }
+
+    /// Load a compact bundle with explicit memory/throughput options.
+    pub fn load_with_options(bundle_path: &Path, opts: &LoadOptions) -> Result<Self> {
+        let low_mem = opts.low_memory;
         let model_dir = if bundle_path.join("metadata.sqlite").exists() {
             bundle_path.to_path_buf()
         } else if bundle_path.join("model").join("metadata.sqlite").exists() {
@@ -131,18 +145,18 @@ impl RecommenderEngine {
         let artist_ann =
             BinaryHnswIndex::view(&model_dir.join("artists_b1.usearch"), &signs, 2, 400)?;
 
-        let metadata = MetadataStore::open(&model_dir.join("metadata.sqlite"))?;
+        let metadata = MetadataStore::open_with_options(&model_dir.join("metadata.sqlite"), low_mem)?;
         let artist_graph = ArtistGraphRules::load(&model_dir.join("artist_graph.json"));
         let genre_counts = metadata.get_genre_counts();
 
-        let vibe = match OnnxVibeEncoder::load(&model_dir, dim) {
+        let vibe = match OnnxVibeEncoder::load_with_options(&model_dir, dim, low_mem) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("Skipping ONNX Vibe encoder: {e}");
                 None
             }
         };
-        let acarec = match OnnxAcaRecEncoder::load(&model_dir) {
+        let acarec = match OnnxAcaRecEncoder::load_with_options(&model_dir, low_mem) {
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!("Skipping ONNX ACARec encoder: {e}");

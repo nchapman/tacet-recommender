@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 #[derive(Debug, Deserialize)]
@@ -44,8 +44,29 @@ static RE_FEAT: LazyLock<Regex> =
 static RE_REMASTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:remaster(?:ed)?|anniversary|deluxe|mono|stereo)\b").unwrap());
 
+fn build_acarec_session(onnx_path: &Path, low_memory: bool) -> Result<Session> {
+    let env = crate::shared_ort_env()?;
+    let mut b = Session::builder(env)
+        .map_err(|e| RecError::Onnx(format!("session builder: {e}")))?
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .map_err(|e| RecError::Onnx(format!("auto_device: {e}")))?
+        .with_intra_threads(1)
+        .map_err(|e| RecError::Onnx(format!("intra_threads: {e}")))?
+        .with_inter_threads(1)
+        .map_err(|e| RecError::Onnx(format!("inter_threads: {e}")))?;
+    if low_memory {
+        b = b
+            .with_memory_pattern(false)
+            .map_err(|e| RecError::Onnx(format!("memory_pattern: {e}")))?;
+    }
+    b.commit_from_file(onnx_path)
+        .map_err(|e| RecError::Onnx(format!("failed to load {}: {e}", onnx_path.display())))
+}
+
 pub struct OnnxAcaRecEncoder {
-    session: Mutex<Session>,
+    onnx_path: PathBuf,
+    low_memory: bool,
+    session: Mutex<Option<Session>>,
     genre_to_idx: HashMap<String, usize>,
     pub content_dim: usize,
     pub cf_dim: usize,
@@ -54,6 +75,10 @@ pub struct OnnxAcaRecEncoder {
 
 impl OnnxAcaRecEncoder {
     pub fn load(model_dir: &Path) -> Result<Option<Self>> {
+        Self::load_with_options(model_dir, false)
+    }
+
+    pub fn load_with_options(model_dir: &Path, low_memory: bool) -> Result<Option<Self>> {
         let onnx_path = model_dir.join("acarec_audio.onnx");
         let meta_path = model_dir.join("acarec_meta.json");
         if !onnx_path.exists() || !meta_path.exists() {
@@ -67,20 +92,15 @@ impl OnnxAcaRecEncoder {
             .map(|(i, g)| (g.to_lowercase(), i))
             .collect();
 
-        let env = crate::shared_ort_env()?;
-
-        let session = Session::builder(env)
-            .map_err(|e| RecError::Onnx(format!("session builder: {e}")))?
-            .with_auto_device(AutoDevicePolicy::PreferCPU)
-            .map_err(|e| RecError::Onnx(format!("auto_device: {e}")))?
-            .with_intra_threads(1)
-            .map_err(|e| RecError::Onnx(format!("intra_threads: {e}")))?
-            .with_inter_threads(1)
-            .map_err(|e| RecError::Onnx(format!("inter_threads: {e}")))?
-            .commit_from_file(&onnx_path)
-            .map_err(|e| RecError::Onnx(format!("failed to load {}: {e}", onnx_path.display())))?;
+        let session = if low_memory {
+            None
+        } else {
+            Some(build_acarec_session(&onnx_path, false)?)
+        };
 
         Ok(Some(Self {
+            onnx_path,
+            low_memory,
             session: Mutex::new(session),
             genre_to_idx,
             content_dim: meta.content_dim,
@@ -190,8 +210,26 @@ impl OnnxAcaRecEncoder {
         let cm_t = Tensor::from_array(([1usize, self.max_ctx], ctx_mask))
             .map_err(|e| RecError::Onnx(format!("ctx_mask tensor: {e}")))?;
 
-        let mut pred: Vec<f32> = {
-            let mut sess = self.session.lock();
+        let mut pred: Vec<f32> = if self.low_memory {
+            let mut sess = build_acarec_session(&self.onnx_path, true)?;
+            let outputs = sess
+                .run(ort::inputs![
+                    "target_x" => tx_t,
+                    "ctx_x" => cx_t,
+                    "ctx_emb" => ce_t,
+                    "ctx_mask" => cm_t,
+                ])
+                .map_err(|e| RecError::Onnx(format!("acarec run failed: {e}")))?;
+            let (_, data) = outputs["pred_emb"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| RecError::Onnx(format!("extract pred_emb failed: {e}")))?;
+            data.to_vec()
+        } else {
+            let mut guard = self.session.lock();
+            if guard.is_none() {
+                *guard = Some(build_acarec_session(&self.onnx_path, false)?);
+            }
+            let sess = guard.as_mut().expect("initialized");
             let outputs = sess
                 .run(ort::inputs![
                     "target_x" => tx_t,
