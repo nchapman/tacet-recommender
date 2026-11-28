@@ -172,13 +172,19 @@ export function ReleaseGroupsGrid({
           key={rg.release_group_mbid}
           className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-md transition hover:border-white/[0.16] hover:bg-white/[0.05]"
         >
-          {/* Procedural Tacet-style cover square */}
-          <div
-            className="relative flex aspect-[16/10] items-end justify-between p-3.5"
-            style={{ backgroundImage: coverGradient(rg.release_group_mbid) }}
-          >
-            <Disc3 className="h-7 w-7 text-white/25 transition duration-300 group-hover:rotate-45 group-hover:text-white/45" />
-            <div className="flex items-center gap-1.5">
+          {/* Procedural Tacet-style UltraBlur cover header */}
+          <div className="relative flex aspect-[16/10] items-end justify-between overflow-hidden bg-[#101015] p-3.5">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-10 scale-125 blur-3xl saturate-125"
+              style={{ backgroundImage: coverGradient(rg.release_group_mbid) }}
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-black/10"
+            />
+            <Disc3 className="relative z-10 h-7 w-7 text-white/25 transition duration-300 group-hover:rotate-45 group-hover:text-white/45" />
+            <div className="relative z-10 flex items-center gap-1.5">
               {rg.release_year && (
                 <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10.5px] text-white/80 backdrop-blur-sm tabular-nums">
                   {rg.release_year}

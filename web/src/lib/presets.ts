@@ -79,7 +79,7 @@ export const DEMO_PRESETS: DemoPreset[] = [
   },
 ];
 
-/** Deterministic subtle cover art gradient for release groups (purely local, no external calls). */
+/** Deterministic 4-corner UltraBlur color wash for release groups (purely local, no external calls). */
 export function coverGradient(seed: string): string {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i++) {
@@ -87,13 +87,15 @@ export function coverGradient(seed: string): string {
     h = Math.imul(h, 16777619);
   }
   const h1 = Math.abs(h) % 360;
-  const h2 = (h1 + 38 + (Math.abs(h >> 8) % 60)) % 360;
-  const h3 = (h1 + 190) % 360;
+  const h2 = (h1 + 42 + (Math.abs(h >> 8) % 55)) % 360;
+  const h3 = (h1 + 175 + (Math.abs(h >> 16) % 40)) % 360;
+  const h4 = (h1 + 260) % 360;
   return [
-    `radial-gradient(85% 85% at 20% 18%, hsla(${h1}, 54%, 34%, 0.72) 0%, transparent 72%)`,
-    `radial-gradient(80% 80% at 85% 82%, hsla(${h2}, 48%, 26%, 0.78) 0%, transparent 74%)`,
-    `radial-gradient(60% 60% at 75% 20%, hsla(${h3}, 40%, 24%, 0.45) 0%, transparent 70%)`,
-    `linear-gradient(145deg, #16161c 0%, #0d0d11 100%)`,
+    `radial-gradient(ellipse 110% 110% at 10% 10%, hsla(${h1}, 58%, 40%, 0.85) 0%, transparent 80%)`,
+    `radial-gradient(ellipse 115% 115% at 92% 15%, hsla(${h2}, 52%, 34%, 0.8) 0%, transparent 82%)`,
+    `radial-gradient(ellipse 120% 120% at 18% 92%, hsla(${h3}, 48%, 28%, 0.85) 0%, transparent 85%)`,
+    `radial-gradient(ellipse 110% 110% at 88% 88%, hsla(${h4}, 45%, 24%, 0.78) 0%, transparent 82%)`,
+    `linear-gradient(145deg, #16161d 0%, #0d0d12 100%)`,
   ].join(", ");
 }
 
