@@ -105,6 +105,8 @@ export function App() {
   const [draftKind, setDraftKind] = useState<SeedKind>("artist");
   const [draftValue, setDraftValue] = useState("");
   const [draftWeight, setDraftWeight] = useState(1.0);
+  const [genreMenuOpen, setGenreMenuOpen] = useState(false);
+  const [genreHighlight, setGenreHighlight] = useState(0);
 
   // Tuning controls
   const [showTuning, setShowTuning] = useState(false);
@@ -306,6 +308,19 @@ export function App() {
     const next = [...seeds, makeSeed(draftKind, val, draftWeight)];
     setSeeds(next);
     setDraftValue("");
+    setGenreMenuOpen(false);
+    setActivePresetId(null);
+    if (mode !== "resolve") {
+      void runRecommend(mode, next);
+    }
+  };
+
+  const handleSelectGenreSuggestion = (genre: string) => {
+    const next = [...seeds, makeSeed("genre", genre, draftWeight, genre)];
+    setSeeds(next);
+    setDraftValue("");
+    setGenreMenuOpen(false);
+    setGenreHighlight(0);
     setActivePresetId(null);
     if (mode !== "resolve") {
       void runRecommend(mode, next);
@@ -479,6 +494,21 @@ export function App() {
       void runRecommend(next, seeds);
     }
   };
+
+  const genreSuggestions = useMemo(() => {
+    if (draftKind !== "genre") return [];
+    const q = draftValue.trim().toLowerCase();
+    if (!q) return genres.slice(0, 12);
+    const prefix: GenreCount[] = [];
+    const contains: GenreCount[] = [];
+    for (const g of genres) {
+      const name = g.genre.toLowerCase();
+      if (name.startsWith(q)) prefix.push(g);
+      else if (name.includes(q)) contains.push(g);
+      if (prefix.length >= 12) break;
+    }
+    return [...prefix, ...contains].slice(0, 12);
+  }, [draftKind, draftValue, genres]);
 
   const hasPositiveSeed = useMemo(() => seeds.some((s) => s.weight > 0), [seeds]);
   const activePreset = useMemo(
@@ -709,14 +739,18 @@ export function App() {
           ) : (
             <>
               {/* Multi-Seed Composer */}
-              <section className="mb-5 rounded-xl border border-white/[0.08] bg-white/[0.035] p-4 backdrop-blur-md">
+              <section className="relative z-20 mb-5 rounded-xl border border-white/[0.08] bg-white/[0.035] p-4 backdrop-blur-md">
                 <form
                   onSubmit={handleAddDraftSeed}
                   className="flex flex-col gap-2 sm:flex-row sm:items-center"
                 >
                   <Select
                     value={draftKind}
-                    onValueChange={(v) => setDraftKind(v as SeedKind)}
+                    onValueChange={(v) => {
+                      setDraftKind(v as SeedKind);
+                      setGenreMenuOpen(false);
+                      setGenreHighlight(0);
+                    }}
                   >
                     <SelectTrigger className="w-full sm:w-[195px]">
                       <SelectValue />
@@ -730,19 +764,77 @@ export function App() {
                     </SelectContent>
                   </Select>
 
-                  <input
-                    type="text"
-                    value={draftValue}
-                    onChange={(e) => setDraftValue(e.target.value)}
-                    list={draftKind === "genre" ? "tacet-genres-list" : undefined}
-                    placeholder={SEED_KIND_META[draftKind].placeholder}
-                    className="h-10 flex-1 rounded-lg border border-white/[0.1] bg-black/35 px-3.5 text-sm text-white placeholder:text-white/35 focus:border-white/30 focus:outline-none"
-                  />
-                  <datalist id="tacet-genres-list">
-                    {genres.slice(0, 400).map((g) => (
-                      <option key={g.genre} value={g.genre} />
-                    ))}
-                  </datalist>
+                  <div className="relative flex-1">
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={draftValue}
+                      onFocus={() => {
+                        if (draftKind === "genre") setGenreMenuOpen(true);
+                      }}
+                      onBlur={() => {
+                        window.setTimeout(() => setGenreMenuOpen(false), 120);
+                      }}
+                      onChange={(e) => {
+                        setDraftValue(e.target.value);
+                        setGenreHighlight(0);
+                        if (draftKind === "genre") setGenreMenuOpen(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (draftKind !== "genre" || !genreMenuOpen || genreSuggestions.length === 0) {
+                          return;
+                        }
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setGenreHighlight((i) => (i + 1) % genreSuggestions.length);
+                        } else if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setGenreHighlight(
+                            (i) => (i - 1 + genreSuggestions.length) % genreSuggestions.length,
+                          );
+                        } else if (e.key === "Escape") {
+                          setGenreMenuOpen(false);
+                        } else if (e.key === "Enter" && genreSuggestions[genreHighlight]) {
+                          e.preventDefault();
+                          handleSelectGenreSuggestion(genreSuggestions[genreHighlight].genre);
+                        }
+                      }}
+                      placeholder={SEED_KIND_META[draftKind].placeholder}
+                      aria-expanded={draftKind === "genre" && genreMenuOpen && genreSuggestions.length > 0}
+                      aria-autocomplete={draftKind === "genre" ? "list" : "none"}
+                      className="h-10 w-full rounded-lg border border-white/[0.1] bg-black/35 px-3.5 text-sm text-white placeholder:text-white/35 focus:border-white/30 focus:outline-none"
+                    />
+                    {draftKind === "genre" && genreMenuOpen && genreSuggestions.length > 0 && (
+                      <ul
+                        role="listbox"
+                        aria-label="Genre suggestions"
+                        className="absolute right-0 left-0 z-40 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-white/[0.1] bg-[#141418]/95 p-1 shadow-2xl backdrop-blur-2xl"
+                      >
+                        {genreSuggestions.map((g, idx) => (
+                          <li key={g.genre} role="option" aria-selected={idx === genreHighlight}>
+                            <button
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                handleSelectGenreSuggestion(g.genre);
+                              }}
+                              onMouseEnter={() => setGenreHighlight(idx)}
+                              className={`flex w-full items-center justify-between rounded-lg px-3 py-1.5 text-left text-xs transition-colors ${
+                                idx === genreHighlight
+                                  ? "bg-white/[0.09] text-white"
+                                  : "text-white/80 hover:bg-white/[0.06] hover:text-white"
+                              }`}
+                            >
+                              <span className="truncate">{g.genre}</span>
+                              <span className="ml-3 shrink-0 font-mono text-[10.5px] text-white/40 tabular-nums">
+                                {formatCount(g.recording_count)}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
 
                   <div className="flex items-center gap-2">
                     <button
