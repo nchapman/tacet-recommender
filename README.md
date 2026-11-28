@@ -24,7 +24,7 @@ Supports track, album, and artist similarity, multi-seed playlists with positive
 
 ## Bundles
 
-Prebuilt bundles are hosted on Hugging Face:
+Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2`](https://huggingface.co/nchapman/tacet-recommender-v8.2):
 
 | Bundle | Disk Size | Warm RSS | Tracks | Albums (LPs) | Artists | Quantization |
 |---|---:|---:|---:|---:|---:|---|

@@ -5,12 +5,12 @@
 #   ./scripts/download-bundle.sh [lite|full] [dest_dir]
 #
 # Environment variables:
-#   TACET_HF_REPO  Hugging Face repo id (default: tacet-audio/tacet-recommender-v8.2)
+#   TACET_HF_REPO  Hugging Face repo id (default: nchapman/tacet-recommender-v8.2)
 #   HF_TOKEN       Optional Hugging Face token (only needed for private/gated repos)
 set -euo pipefail
 
 VARIANT="${1:-lite}"
-REPO="${TACET_HF_REPO:-tacet-audio/tacet-recommender-v8.2}"
+REPO="${TACET_HF_REPO:-nchapman/tacet-recommender-v8.2}"
 
 case "$VARIANT" in
   lite)

@@ -10,7 +10,7 @@ tags:
 
 # Tacet Recommender v8.2 Bundles
 
-Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://github.com/tacet-audio/tacet-recommender) — a stateless, pure-Rust MusicBrainz-native music recommendation engine.
+Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://github.com/nchapman/tacet-recommender) — a stateless, pure-Rust MusicBrainz-native music recommendation engine.
 
 ## Available Variants
 
@@ -49,7 +49,7 @@ Each `<variant>/model/` directory is completely self-contained:
 ## Quickstart
 
 ```bash
-git clone https://github.com/tacet-audio/tacet-recommender
+git clone https://github.com/nchapman/tacet-recommender
 cd tacet-recommender
 ./scripts/download-bundle.sh lite
 cargo run --release -p tacet-rec-server -- --bundle ./bundles/v8.2-lite --bind 0.0.0.0:8080
