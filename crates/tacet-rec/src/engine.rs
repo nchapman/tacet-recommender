@@ -139,11 +139,11 @@ impl RecommenderEngine {
         let genre_emb = EmbeddingTable::load(&model_dir, "genre", None)?;
         let dim = track_emb.dim();
 
-        let track_ann = BinaryHnswIndex::view(&model_dir.join("tracks_b1.usearch"), &signs, 4, 400)?;
+        let track_ann = BinaryHnswIndex::view(&model_dir.join("tracks_b1.usearch"), &signs, 2, 400)?;
         let album_lp_ann =
-            BinaryHnswIndex::view(&model_dir.join("albums_lp_b1.usearch"), &signs, 4, 400)?;
+            BinaryHnswIndex::view(&model_dir.join("albums_lp_b1.usearch"), &signs, 2, 400)?;
         let artist_ann =
-            BinaryHnswIndex::view(&model_dir.join("artists_b1.usearch"), &signs, 4, 400)?;
+            BinaryHnswIndex::view(&model_dir.join("artists_b1.usearch"), &signs, 2, 400)?;
 
         let metadata = MetadataStore::open(&model_dir.join("metadata.sqlite"))?;
         let artist_graph = ArtistGraphRules::load(&model_dir.join("artist_graph.json"));
