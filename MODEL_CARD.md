@@ -16,8 +16,8 @@ Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://githu
 
 | Directory | Size | Tracks | Albums (Studio LPs) | Artists | Genres | Storage Format |
 |---|---:|---:|---:|---:|---:|---|
-| `v8.2-full/model/` | `3.25 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `1,134` | `SQLite` + `B1+RHT` USearch HNSW + `int8` |
-| `v8.2-lite/model/` | `1.01 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `1,134` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
+| `v8.2-full/model/` | `3.25 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `int8` |
+| `v8.2-lite/model/` | `1.01 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
 
 - **`v8.2-full`**: full 1.68M-track catalog with per-row `int8` quantized 512-d embeddings. Recommended for production servers with `>= 4 GB` RAM.
 - **`v8.2-lite`**: top 400k tracks & 150k studio LPs with 4-bit `NF4 + RHT` quantized embeddings (~`1.4 GB` warm RSS). Recommended for laptops, single-board servers, and smaller deployments.
