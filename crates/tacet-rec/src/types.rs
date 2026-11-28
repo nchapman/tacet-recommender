@@ -376,6 +376,61 @@ impl Default for ArtistRecommendOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RerankOptions {
+    pub limit: Option<usize>,
+    pub diversity: f32,
+    pub novelty: f32,
+    pub max_per_artist: usize,
+    pub lse_temp: f32,
+    pub neg_beta: f32,
+    pub neg_tau: f32,
+    pub audio_filters: Option<AudioFilters>,
+}
+
+impl Default for RerankOptions {
+    fn default() -> Self {
+        Self {
+            limit: None,
+            diversity: 0.0,
+            novelty: 0.0,
+            max_per_artist: 0,
+            lse_temp: 3.0,
+            neg_beta: 0.65,
+            neg_tau: 0.12,
+            audio_filters: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerankRecordingsResponse {
+    pub model_version: String,
+    pub basis: String,
+    pub resolved_seeds: Vec<ResolvedSeedInfo>,
+    pub unresolved_seeds: Vec<UnresolvedSeed>,
+    pub unresolved_candidates: Vec<String>,
+    pub recordings: Vec<RecordingItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerankReleaseGroupsResponse {
+    pub model_version: String,
+    pub resolved_seeds: Vec<ResolvedSeedInfo>,
+    pub unresolved_seeds: Vec<UnresolvedSeed>,
+    pub unresolved_candidates: Vec<String>,
+    pub release_groups: Vec<ReleaseGroupItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerankArtistsResponse {
+    pub model_version: String,
+    pub resolved_seeds: Vec<ResolvedSeedInfo>,
+    pub unresolved_seeds: Vec<UnresolvedSeed>,
+    pub unresolved_candidates: Vec<String>,
+    pub artists: Vec<ArtistItem>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchEntityType {

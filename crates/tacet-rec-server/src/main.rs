@@ -346,6 +346,33 @@ struct SearchQuery {
     limit: usize,
 }
 
+#[derive(Deserialize)]
+struct RerankBody {
+    candidates: Vec<String>,
+    #[serde(default)]
+    recordings: Vec<WeightedSeed>,
+    #[serde(default)]
+    release_groups: Vec<WeightedSeed>,
+    #[serde(default)]
+    artists: Vec<WeightedSeed>,
+    #[serde(default)]
+    genres: Vec<WeightedSeed>,
+    #[serde(default)]
+    moods: Vec<WeightedSeed>,
+    #[serde(default)]
+    cold_recordings: Vec<ColdRecordingSeed>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    diversity: f32,
+    #[serde(default)]
+    novelty: f32,
+    #[serde(default)]
+    max_per_artist: usize,
+    #[serde(default)]
+    audio_filters: Option<AudioFilters>,
+}
+
 fn default_search_type() -> String {
     "artist".to_string()
 }
@@ -667,6 +694,92 @@ async fn recommend_next(
     Ok(Json(serde_json::to_value(resp).unwrap()))
 }
 
+const MAX_RERANK_CANDIDATES: usize = 2000;
+
+fn build_rerank_opts(body: &RerankBody) -> Result<tacet_rec::RerankOptions, ApiError> {
+    if body.candidates.len() > MAX_RERANK_CANDIDATES {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "too_many_candidates",
+            format!("Maximum {MAX_RERANK_CANDIDATES} candidates per rerank request"),
+        ));
+    }
+    Ok(tacet_rec::RerankOptions {
+        limit: body.limit.map(|l| l.clamp(1, MAX_RERANK_CANDIDATES)),
+        diversity: body.diversity.clamp(0.0, 1.0),
+        novelty: body.novelty.clamp(-1.0, 2.0),
+        max_per_artist: body.max_per_artist.min(100),
+        audio_filters: body.audio_filters.clone(),
+        ..Default::default()
+    })
+}
+
+async fn rerank_recordings(
+    State(state): State<AppState>,
+    Json(body): Json<RerankBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let opts = build_rerank_opts(&body)?;
+    let seeds = collect_seeds(
+        body.recordings,
+        body.artists,
+        body.release_groups,
+        body.genres,
+        body.moods,
+        &body.cold_recordings,
+    )?;
+    let eng = state.engine.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        eng.rerank_recordings(&body.candidates, &seeds, &body.cold_recordings, &opts)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    Ok(Json(serde_json::to_value(resp).unwrap()))
+}
+
+async fn rerank_release_groups(
+    State(state): State<AppState>,
+    Json(body): Json<RerankBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let opts = build_rerank_opts(&body)?;
+    let seeds = collect_seeds(
+        body.recordings,
+        body.artists,
+        body.release_groups,
+        body.genres,
+        body.moods,
+        &body.cold_recordings,
+    )?;
+    let eng = state.engine.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        eng.rerank_release_groups(&body.candidates, &seeds, &body.cold_recordings, &opts)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    Ok(Json(serde_json::to_value(resp).unwrap()))
+}
+
+async fn rerank_artists(
+    State(state): State<AppState>,
+    Json(body): Json<RerankBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let opts = build_rerank_opts(&body)?;
+    let seeds = collect_seeds(
+        body.recordings,
+        body.artists,
+        body.release_groups,
+        body.genres,
+        body.moods,
+        &body.cold_recordings,
+    )?;
+    let eng = state.engine.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        eng.rerank_artists(&body.candidates, &seeds, &body.cold_recordings, &opts)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))??;
+    Ok(Json(serde_json::to_value(resp).unwrap()))
+}
+
 fn build_router(state: AppState, enable_ui: bool) -> Router {
     let router = Router::new()
         .route("/health", get(health))
@@ -683,7 +796,10 @@ fn build_router(state: AppState, enable_ui: bool) -> Router {
             post(recommend_release_groups),
         )
         .route("/v1/recommend/artists", post(recommend_artists))
-        .route("/v1/recommend/next", post(recommend_next));
+        .route("/v1/recommend/next", post(recommend_next))
+        .route("/v1/rerank/recordings", post(rerank_recordings))
+        .route("/v1/rerank/release-groups", post(rerank_release_groups))
+        .route("/v1/rerank/artists", post(rerank_artists));
 
     let router = if enable_ui {
         router.fallback(serve_ui)
@@ -1400,6 +1516,74 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(!next_json["recordings"].as_array().unwrap().is_empty());
+
+        // POST /v1/rerank/{recordings,release-groups,artists}
+        // Pass REC_3 (jazz) before REC_2 (shoegaze, via ISRC) + duplicate + unknown;
+        // seeded with shoegaze -> REC_2 must rank #1, unknown goes to unresolved_candidates.
+        let (st, _, rr_rec) = send_json(
+            &app,
+            Method::POST,
+            "/v1/rerank/recordings",
+            Some(serde_json::json!({
+                "candidates": [REC_3, "GB01A9300002", REC_2, "not-a-real-recording"],
+                "genres": [{"value": "shoegaze", "weight": 1.0}]
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let rr_recs = rr_rec["recordings"].as_array().unwrap();
+        assert_eq!(rr_recs.len(), 2);
+        assert_eq!(rr_recs[0]["recording_mbid"], REC_2);
+        assert_eq!(rr_recs[1]["recording_mbid"], REC_3);
+        assert_eq!(
+            rr_rec["unresolved_candidates"].as_array().unwrap(),
+            &[serde_json::json!("not-a-real-recording")]
+        );
+
+        let (st, _, rr_rg) = send_json(
+            &app,
+            Method::POST,
+            "/v1/rerank/release-groups",
+            Some(serde_json::json!({
+                "candidates": [RG_3, "887830015998", "unknown-upc"],
+                "artists": [{"value": "Slowdive", "weight": 1.0}]
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rr_rg["release_groups"][0]["release_group_mbid"], RG_1);
+        assert_eq!(rr_rg["unresolved_candidates"].as_array().unwrap().len(), 1);
+
+        let (st, _, rr_art) = send_json(
+            &app,
+            Method::POST,
+            "/v1/rerank/artists",
+            Some(serde_json::json!({
+                "candidates": ["Ryo Fukui", "My Bloody Valentine"],
+                "genres": [{"value": "shoegaze", "weight": 1.0}]
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(rr_art["artists"][0]["artist_mbid"], ART_1);
+
+        // Guardrail: >2000 candidates -> 400 BAD_REQUEST
+        let too_many: Vec<&str> = vec![REC_1; 2001];
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/rerank/recordings",
+            Some(serde_json::json!({
+                "candidates": too_many,
+                "genres": [{"value": "shoegaze", "weight": 1.0}]
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         // 2) Router with --ui disabled returns 404 on /
         let api_only = build_router(

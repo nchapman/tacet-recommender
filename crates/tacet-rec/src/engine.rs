@@ -17,9 +17,10 @@ use crate::types::{
     ArtistItem, ArtistRecommendOptions, ArtistRecommendationResponse, ArtistRef, BundleStats,
     ColdRecordingSeed, GenreCount, RecordingItem, RecordingRecommendOptions,
     RecordingRecommendationResponse, ReleaseGroupItem, ReleaseGroupRecommendOptions,
-    ReleaseGroupRecommendationResponse, ResolveQuery, ResolveResponse, ResolveResultItem,
-    ResolvedSeedInfo, SearchEntityType, SearchItem, SearchResponse, SeedSpec, SeedType,
-    UnresolvedSeed,
+    ReleaseGroupRecommendationResponse, RerankArtistsResponse, RerankOptions,
+    RerankRecordingsResponse, RerankReleaseGroupsResponse, ResolveQuery, ResolveResponse,
+    ResolveResultItem, ResolvedSeedInfo, SearchEntityType, SearchItem, SearchResponse, SeedSpec,
+    SeedType, UnresolvedSeed,
 };
 use crate::vibe::OnnxVibeEncoder;
 use serde::Deserialize;
@@ -2206,6 +2207,508 @@ impl RecommenderEngine {
             model_version: self.model_version.clone(),
             resolved_seeds: resolved_info,
             unresolved_seeds: unresolved,
+            artists,
+        })
+    }
+
+    fn score_candidate_indices(
+        table: &EmbeddingTable,
+        cand_idxs: &[usize],
+        q_vec: &[f32],
+        pos: &[ResolvedSeed],
+        neg: &[ResolvedSeed],
+        opts: &RerankOptions,
+    ) -> Vec<f32> {
+        let mut all_q: Vec<&[f32]> = Vec::with_capacity(1 + pos.len() + neg.len());
+        all_q.push(q_vec);
+        let use_lse = pos.len() > 1;
+        if use_lse {
+            for r in pos {
+                all_q.push(&r.vector);
+            }
+        }
+        let neg_offset = all_q.len();
+        for r in neg {
+            all_q.push(&r.vector);
+        }
+
+        let dots = table.dot_subset_multi(cand_idxs, &all_q);
+        let mut scores = Vec::with_capacity(cand_idxs.len());
+
+        let pos_w_sum: f32 = if use_lse {
+            pos.iter().map(|r| r.weight).sum::<f32>().max(1e-8)
+        } else {
+            1.0
+        };
+
+        for (i, &base) in dots[0].iter().enumerate() {
+            let mut s = base;
+            if use_lse {
+                let mut m = f32::NEG_INFINITY;
+                for p in 0..pos.len() {
+                    let v = dots[1 + p][i] * opts.lse_temp;
+                    if v > m {
+                        m = v;
+                    }
+                }
+                let mut acc = 0.0f32;
+                for (p, rs) in pos.iter().enumerate() {
+                    acc += (rs.weight / pos_w_sum) * (dots[1 + p][i] * opts.lse_temp - m).exp();
+                }
+                let lse = (m + acc.max(1e-12).ln()) / opts.lse_temp;
+                s = 0.5 * s + 0.5 * lse;
+            }
+            if !neg.is_empty() {
+                s -= compute_negative_penalty(
+                    neg,
+                    |k| dots[neg_offset + k][i],
+                    opts.neg_beta,
+                    opts.neg_tau,
+                );
+            }
+            scores.push(s);
+        }
+        scores
+    }
+
+    /// Rerank a caller-supplied list of candidate recordings (MBIDs or ISRCs) against weighted seeds.
+    pub fn rerank_recordings(
+        &self,
+        candidates: &[String],
+        seeds: &[SeedSpec],
+        cold_recordings: &[ColdRecordingSeed],
+        opts: &RerankOptions,
+    ) -> Result<RerankRecordingsResponse> {
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds) =
+            self.resolve_all_seeds(seeds, cold_recordings);
+        let basis = if resolved_info.len() == 1 {
+            resolved_info[0].basis.clone()
+        } else if !resolved_info.is_empty() {
+            "multi_seed".to_string()
+        } else {
+            "none".to_string()
+        };
+
+        let mut seen = HashSet::new();
+        let mut cand_idxs = Vec::new();
+        let mut cand_ids = Vec::new();
+        let mut unresolved_candidates = Vec::new();
+        for raw in candidates {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(tid) = self.resolve_track_id(trimmed)
+                && let Some(idx) = self.track_ids.get_index(&tid)
+            {
+                if seen.insert(idx) {
+                    cand_idxs.push(idx);
+                    cand_ids.push(tid);
+                }
+            } else {
+                unresolved_candidates.push(trimmed.to_string());
+            }
+        }
+
+        let Some(q_vec) = q_opt else {
+            return Ok(RerankRecordingsResponse {
+                model_version: self.model_version.clone(),
+                basis,
+                resolved_seeds: resolved_info,
+                unresolved_seeds,
+                unresolved_candidates,
+                recordings: Vec::new(),
+            });
+        };
+        if cand_idxs.is_empty() {
+            return Ok(RerankRecordingsResponse {
+                model_version: self.model_version.clone(),
+                basis,
+                resolved_seeds: resolved_info,
+                unresolved_seeds,
+                unresolved_candidates,
+                recordings: Vec::new(),
+            });
+        }
+
+        let mut raw_scores = Self::score_candidate_indices(
+            &self.track_emb,
+            &cand_idxs,
+            &q_vec,
+            &pos,
+            &neg,
+            opts,
+        );
+
+        let mut kept: Vec<(usize, String, f32, Option<Arc<crate::sqlite::TrackMeta>>)> =
+            Vec::with_capacity(cand_idxs.len());
+        for i in 0..cand_idxs.len() {
+            let tm = self.metadata.get_track(&cand_ids[i]);
+            if let Some(ref af) = opts.audio_filters {
+                let taf = tm.as_ref().and_then(|m| m.audio_features.as_ref());
+                if !af.matches(taf) {
+                    continue;
+                }
+            }
+            if opts.novelty.abs() > 1e-6
+                && let Some(ref m) = tm
+            {
+                let pop_n = (((m.popularity.max(0) as f32) + 1.0).ln() / 9.5).clamp(0.0, 1.0);
+                raw_scores[i] += -opts.novelty * 0.12 * (pop_n - 0.5) + 0.05 * m.acclaim;
+            }
+            kept.push((cand_idxs[i], cand_ids[i].clone(), raw_scores[i], tm));
+        }
+        kept.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        // Optional max_per_artist cap
+        if opts.max_per_artist > 0 {
+            let mut art_counts: HashMap<String, usize> = HashMap::new();
+            kept.retain(|(_, _, _, tm)| {
+                let primary = tm
+                    .as_ref()
+                    .and_then(|m| m.artist_ids.first().cloned())
+                    .unwrap_or_default();
+                if primary.is_empty() {
+                    return true;
+                }
+                let c = art_counts.entry(primary).or_insert(0);
+                if *c >= opts.max_per_artist {
+                    false
+                } else {
+                    *c += 1;
+                    true
+                }
+            });
+        }
+
+        let limit = opts.limit.unwrap_or(kept.len()).min(kept.len());
+        let final_order: Vec<(usize, f32)> = if opts.diversity > 1e-4 && limit > 1 {
+            let pool_idxs: Vec<usize> = kept.iter().map(|x| x.0).collect();
+            let pool_scores: Vec<f32> = kept.iter().map(|x| x.2).collect();
+            let pool_embs = self.track_emb.get_rows(&pool_idxs);
+            let (sel, sc) = Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
+            sel.into_iter().zip(sc).collect()
+        } else {
+            (0..limit).map(|i| (i, kept[i].2)).collect()
+        };
+
+        let recordings = final_order
+            .into_iter()
+            .map(|(k_i, score)| {
+                let (_, ref tid, _, ref tm) = kept[k_i];
+                let (title, artists, rg_mbid, rg_title, isrc, work_mbid, genres, af) =
+                    if let Some(m) = tm {
+                        let artists: Vec<ArtistRef> = m
+                            .artist_ids
+                            .iter()
+                            .enumerate()
+                            .map(|(j, aid)| ArtistRef {
+                                artist_mbid: aid.clone(),
+                                name: m.artist_names.get(j).cloned().unwrap_or_default(),
+                            })
+                            .collect();
+                        (
+                            m.title.clone(),
+                            artists,
+                            m.album_id.clone(),
+                            m.album_title.clone(),
+                            m.isrc.clone(),
+                            m.work_id.clone(),
+                            m.genres.clone(),
+                            m.audio_features.clone(),
+                        )
+                    } else {
+                        (
+                            String::new(),
+                            Vec::new(),
+                            None,
+                            String::new(),
+                            None,
+                            None,
+                            Vec::new(),
+                            None,
+                        )
+                    };
+                RecordingItem {
+                    recording_mbid: tid.clone(),
+                    isrc,
+                    work_mbid,
+                    title,
+                    artists,
+                    release_group_mbid: rg_mbid,
+                    release_group_title: rg_title,
+                    genres,
+                    audio_features: af,
+                    score: (score * 10_000.0).round() / 10_000.0,
+                }
+            })
+            .collect();
+
+        Ok(RerankRecordingsResponse {
+            model_version: self.model_version.clone(),
+            basis,
+            resolved_seeds: resolved_info,
+            unresolved_seeds,
+            unresolved_candidates,
+            recordings,
+        })
+    }
+
+    /// Rerank a caller-supplied list of candidate release groups (MBIDs or UPCs) against weighted seeds.
+    pub fn rerank_release_groups(
+        &self,
+        candidates: &[String],
+        seeds: &[SeedSpec],
+        cold_recordings: &[ColdRecordingSeed],
+        opts: &RerankOptions,
+    ) -> Result<RerankReleaseGroupsResponse> {
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds) =
+            self.resolve_all_seeds(seeds, cold_recordings);
+
+        let mut seen = HashSet::new();
+        let mut cand_idxs = Vec::new();
+        let mut cand_ids = Vec::new();
+        let mut unresolved_candidates = Vec::new();
+        for raw in candidates {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(aid) = self.resolve_album_id(trimmed)
+                && let Some(idx) = self.album_ids.get_index(&aid)
+            {
+                if seen.insert(idx) {
+                    cand_idxs.push(idx);
+                    cand_ids.push(aid);
+                }
+            } else {
+                unresolved_candidates.push(trimmed.to_string());
+            }
+        }
+
+        let Some(q_vec) = q_opt else {
+            return Ok(RerankReleaseGroupsResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds,
+                unresolved_candidates,
+                release_groups: Vec::new(),
+            });
+        };
+        if cand_idxs.is_empty() {
+            return Ok(RerankReleaseGroupsResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds,
+                unresolved_candidates,
+                release_groups: Vec::new(),
+            });
+        }
+
+        let scores = Self::score_candidate_indices(
+            &self.album_emb,
+            &cand_idxs,
+            &q_vec,
+            &pos,
+            &neg,
+            opts,
+        );
+
+        let mut kept: Vec<(usize, String, f32, Option<Arc<crate::sqlite::AlbumMeta>>)> = (0
+            ..cand_idxs.len())
+            .map(|i| {
+                let am = self.metadata.get_album(&cand_ids[i]);
+                (cand_idxs[i], cand_ids[i].clone(), scores[i], am)
+            })
+            .collect();
+        kept.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        if opts.max_per_artist > 0 {
+            let mut art_counts: HashMap<String, usize> = HashMap::new();
+            kept.retain(|(_, _, _, am)| {
+                let primary = am
+                    .as_ref()
+                    .and_then(|m| m.artist_ids.first().cloned())
+                    .unwrap_or_default();
+                if primary.is_empty() {
+                    return true;
+                }
+                let c = art_counts.entry(primary).or_insert(0);
+                if *c >= opts.max_per_artist {
+                    false
+                } else {
+                    *c += 1;
+                    true
+                }
+            });
+        }
+
+        let limit = opts.limit.unwrap_or(kept.len()).min(kept.len());
+        let final_order: Vec<(usize, f32)> = if opts.diversity > 1e-4 && limit > 1 {
+            let pool_idxs: Vec<usize> = kept.iter().map(|x| x.0).collect();
+            let pool_scores: Vec<f32> = kept.iter().map(|x| x.2).collect();
+            let pool_embs = self.album_emb.get_rows(&pool_idxs);
+            let (sel, sc) = Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
+            sel.into_iter().zip(sc).collect()
+        } else {
+            (0..limit).map(|i| (i, kept[i].2)).collect()
+        };
+
+        let release_groups = final_order
+            .into_iter()
+            .map(|(k_i, score)| {
+                let (_, ref aid, _, ref am) = kept[k_i];
+                let (title, artist, artist_mbids, primary_type, total_tracks, release_year, label, upc, cohesion) =
+                    if let Some(m) = am {
+                        (
+                            clean_album_display_title(&m.title),
+                            m.artist.clone(),
+                            m.artist_ids.clone(),
+                            m.album_type.clone(),
+                            m.total_tracks,
+                            m.release_year,
+                            m.label.clone(),
+                            m.upc.clone(),
+                            m.cohesion,
+                        )
+                    } else {
+                        (
+                            String::new(),
+                            String::new(),
+                            Vec::new(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    };
+                ReleaseGroupItem {
+                    release_group_mbid: aid.clone(),
+                    upc,
+                    title,
+                    artist,
+                    artist_mbids,
+                    primary_type,
+                    total_tracks,
+                    release_year,
+                    label,
+                    cohesion,
+                    score: (score * 10_000.0).round() / 10_000.0,
+                }
+            })
+            .collect();
+
+        Ok(RerankReleaseGroupsResponse {
+            model_version: self.model_version.clone(),
+            resolved_seeds: resolved_info,
+            unresolved_seeds,
+            unresolved_candidates,
+            release_groups,
+        })
+    }
+
+    /// Rerank a caller-supplied list of candidate artists (MBIDs or names) against weighted seeds.
+    pub fn rerank_artists(
+        &self,
+        candidates: &[String],
+        seeds: &[SeedSpec],
+        cold_recordings: &[ColdRecordingSeed],
+        opts: &RerankOptions,
+    ) -> Result<RerankArtistsResponse> {
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds) =
+            self.resolve_all_seeds(seeds, cold_recordings);
+
+        let mut seen = HashSet::new();
+        let mut cand_idxs = Vec::new();
+        let mut cand_ids = Vec::new();
+        let mut unresolved_candidates = Vec::new();
+        for raw in candidates {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(aid) = self.resolve_artist_id(trimmed)
+                && let Some(idx) = self.artist_ids.get_index(&aid)
+            {
+                if seen.insert(idx) {
+                    cand_idxs.push(idx);
+                    cand_ids.push(aid);
+                }
+            } else {
+                unresolved_candidates.push(trimmed.to_string());
+            }
+        }
+
+        let Some(q_vec) = q_opt else {
+            return Ok(RerankArtistsResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds,
+                unresolved_candidates,
+                artists: Vec::new(),
+            });
+        };
+        if cand_idxs.is_empty() {
+            return Ok(RerankArtistsResponse {
+                model_version: self.model_version.clone(),
+                resolved_seeds: resolved_info,
+                unresolved_seeds,
+                unresolved_candidates,
+                artists: Vec::new(),
+            });
+        }
+
+        let scores = Self::score_candidate_indices(
+            &self.artist_emb,
+            &cand_idxs,
+            &q_vec,
+            &pos,
+            &neg,
+            opts,
+        );
+
+        let mut kept: Vec<(usize, String, f32)> = (0..cand_idxs.len())
+            .map(|i| (cand_idxs[i], cand_ids[i].clone(), scores[i]))
+            .collect();
+        kept.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+        let limit = opts.limit.unwrap_or(kept.len()).min(kept.len());
+        let final_order: Vec<(usize, f32)> = if opts.diversity > 1e-4 && limit > 1 {
+            let pool_idxs: Vec<usize> = kept.iter().map(|x| x.0).collect();
+            let pool_scores: Vec<f32> = kept.iter().map(|x| x.2).collect();
+            let pool_embs = self.artist_emb.get_rows(&pool_idxs);
+            let (sel, sc) = Self::mmr_select_indices(&pool_scores, &pool_embs, opts.diversity, limit);
+            sel.into_iter().zip(sc).collect()
+        } else {
+            (0..limit).map(|i| (i, kept[i].2)).collect()
+        };
+
+        let artists = final_order
+            .into_iter()
+            .map(|(k_i, score)| {
+                let (_, ref aid, _) = kept[k_i];
+                let (name, genres, followers) = if let Some(m) = self.metadata.get_artist(aid) {
+                    (m.name.clone(), m.genres.clone(), m.followers_total)
+                } else {
+                    (String::new(), Vec::new(), None)
+                };
+                ArtistItem {
+                    artist_mbid: aid.clone(),
+                    name,
+                    genres,
+                    followers,
+                    score: (score * 10_000.0).round() / 10_000.0,
+                }
+            })
+            .collect();
+
+        Ok(RerankArtistsResponse {
+            model_version: self.model_version.clone(),
+            resolved_seeds: resolved_info,
+            unresolved_seeds,
+            unresolved_candidates,
             artists,
         })
     }
