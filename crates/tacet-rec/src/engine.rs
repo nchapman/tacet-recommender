@@ -1020,7 +1020,7 @@ impl RecommenderEngine {
                     raw_value: val.to_string(),
                 })
             }
-            SeedType::ColdRecording => None,
+            SeedType::ColdRecording | SeedType::ProfileCenter => None,
         }
     }
 
@@ -1032,6 +1032,7 @@ impl RecommenderEngine {
         opts: &BuildProfileOptions,
     ) -> Result<BuildProfileResponse> {
         let mut seen: HashSet<(SeedType, String)> = HashSet::new();
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
         let mut vecs: Vec<Vec<f32>> = Vec::new();
         let mut weights: Vec<f32> = Vec::new();
         let mut unresolved_items: Vec<UnresolvedSeed> = Vec::new();
@@ -1049,8 +1050,29 @@ impl RecommenderEngine {
                         .unwrap_or_else(|| trimmed.to_lowercase()),
                 );
                 if seen.insert(dedup_key) {
+                    // Sub-linear per-artist damping (1/sqrt(m)) prevents one prolific artist's
+                    // discography from monopolizing the user's taste centers.
+                    let primary_artist = match (rs.seed_type, rs.resolved_entity_id.as_deref()) {
+                        (SeedType::Artist, Some(aid)) => Some(aid.to_string()),
+                        (SeedType::ReleaseGroup, Some(rgid)) => self
+                            .metadata
+                            .get_album(rgid)
+                            .and_then(|am| am.artist_ids.first().cloned()),
+                        (SeedType::Recording, Some(tid)) => self
+                            .metadata
+                            .get_track(tid)
+                            .and_then(|tm| tm.artist_ids.first().cloned()),
+                        _ => None,
+                    };
+                    let damp = if let Some(aid) = primary_artist {
+                        let cnt = artist_counts.entry(aid).or_insert(0);
+                        *cnt += 1;
+                        1.0 / (*cnt as f32).sqrt()
+                    } else {
+                        1.0
+                    };
                     vecs.push(rs.vector);
-                    weights.push(item.weight);
+                    weights.push(item.weight * damp);
                 }
             } else {
                 unresolved_items.push(UnresolvedSeed {
@@ -1126,10 +1148,22 @@ impl RecommenderEngine {
         if p.centers.is_empty() {
             return Ok(None);
         }
+        if !p.model_version.is_empty() && p.model_version != self.model_version {
+            return Err(RecError::InvalidRequest(format!(
+                "Profile model_version '{}' does not match engine model_version '{}'; rebuild profile",
+                p.model_version, self.model_version
+            )));
+        }
         if p.dim != self.dim {
             return Err(RecError::InvalidRequest(format!(
                 "Profile dim {} does not match engine dim {} (model {}); rebuild profile",
                 p.dim, self.dim, self.model_version
+            )));
+        }
+        if p.centers.len() > 16 {
+            return Err(RecError::InvalidRequest(format!(
+                "Profile has {} centers (maximum 16)",
+                p.centers.len()
             )));
         }
         let mut vecs = Vec::with_capacity(p.centers.len());
@@ -1171,16 +1205,26 @@ impl RecommenderEngine {
         Vec<ResolvedSeedInfo>,
         Vec<UnresolvedSeed>,
         Option<(Vec<Vec<f32>>, Vec<f32>)>,
+        bool,
     )> {
         let prepared_profile = self.validate_profile(profile)?;
+        let has_input_pos_seeds =
+            seeds.iter().any(|s| s.weight > 0.0) || cold_recordings.iter().any(|c| c.weight > 0.0);
         let (mut query_opt, mut pos, neg, resolved_info, unresolved) =
             self.resolve_all_seeds(seeds, cold_recordings);
 
-        // Seedless "For You" mode: when no positive seeds are given, use profile centers as positive seeds.
-        let boost_profile = if query_opt.is_none() {
+        // Seedless "For You" mode ONLY when the caller supplied no positive seeds.
+        // Never silently fall back to "For You" when caller-provided seeds failed to resolve.
+        let mut is_seedless_profile = false;
+        let boost_profile = if !has_input_pos_seeds {
             if let Some((p_vecs, p_ws)) = prepared_profile {
+                is_seedless_profile = true;
                 let mut q = vec![0.0f32; self.dim];
-                for (i, (v, w)) in p_vecs.into_iter().zip(p_ws).enumerate() {
+                for (i, (mut v, w)) in p_vecs.into_iter().zip(p_ws).enumerate() {
+                    if !neg.is_empty() {
+                        apply_orthogonal_negative_projection(&mut v, &neg);
+                        l2_normalize_inplace(&mut v);
+                    }
                     for (a, &b) in q.iter_mut().zip(v.iter()) {
                         *a += w * b;
                     }
@@ -1190,15 +1234,11 @@ impl RecommenderEngine {
                         basis: "profile".to_string(),
                         exclude_track_id: None,
                         resolved_entity_id: None,
-                        seed_type: SeedType::Mood,
+                        seed_type: SeedType::ProfileCenter,
                         raw_value: format!("profile_center_{i}"),
                     });
                 }
                 l2_normalize_inplace(&mut q);
-                if !neg.is_empty() {
-                    apply_orthogonal_negative_projection(&mut q, &neg);
-                    l2_normalize_inplace(&mut q);
-                }
                 query_opt = Some(q);
             }
             None
@@ -1206,12 +1246,79 @@ impl RecommenderEngine {
             prepared_profile
         };
 
-        Ok((query_opt, pos, neg, resolved_info, unresolved, boost_profile))
+        Ok((
+            query_opt,
+            pos,
+            neg,
+            resolved_info,
+            unresolved,
+            boost_profile,
+            is_seedless_profile,
+        ))
+    }
+
+    fn compute_center_bg_means(
+        table: &EmbeddingTable,
+        bg_idxs: &[usize],
+        center_refs: &[&[f32]],
+    ) -> Vec<f32> {
+        if bg_idxs.is_empty() || center_refs.is_empty() {
+            return vec![0.0; center_refs.len()];
+        }
+        let bg_dots = table.dot_subset_multi(bg_idxs, center_refs);
+        let n = bg_idxs.len() as f32;
+        bg_dots
+            .into_iter()
+            .map(|row| row.iter().sum::<f32>() / n)
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_profile_and_neg(
+        &self,
+        table: &EmbeddingTable,
+        bg_idxs: &[usize],
+        cand_idxs: &[usize],
+        pos: &[ResolvedSeed],
+        neg: &[ResolvedSeed],
+        neg_beta: f32,
+        neg_tau: f32,
+    ) -> Vec<f32> {
+        let n = cand_idxs.len();
+        if n == 0 || pos.is_empty() {
+            return vec![0.0; n];
+        }
+        let center_refs: Vec<&[f32]> = pos.iter().map(|p| p.vector.as_slice()).collect();
+        let bg_means = Self::compute_center_bg_means(table, bg_idxs, &center_refs);
+
+        let mut all_q: Vec<&[f32]> = Vec::with_capacity(pos.len() + neg.len());
+        all_q.extend_from_slice(&center_refs);
+        for rs in neg {
+            all_q.push(rs.vector.as_slice());
+        }
+        let dots = table.dot_subset_multi(cand_idxs, &all_q);
+        let k = pos.len();
+        let ws: Vec<f32> = pos.iter().map(|p| p.weight).collect();
+        let mut sims = vec![0.0f32; k];
+        let mut out = Vec::with_capacity(n);
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..n {
+            for c in 0..k {
+                sims[c] = dots[c][i];
+            }
+            let mut s = profile_affinity_from_sims(&sims, &ws, Some(&bg_means));
+            if !neg.is_empty() {
+                s -= compute_negative_penalty(neg, |ni| dots[k + ni][i], neg_beta, neg_tau);
+            }
+            out.push(s);
+        }
+        out
     }
 
     fn apply_profile_boost(
         scores: &mut [f32],
         table: &EmbeddingTable,
+        bg_idxs: &[usize],
         cand_idxs: &[usize],
         p_vecs: &[Vec<f32>],
         p_ws: &[f32],
@@ -1222,6 +1329,7 @@ impl RecommenderEngine {
             return;
         }
         let q_refs: Vec<&[f32]> = p_vecs.iter().map(|v| v.as_slice()).collect();
+        let bg_means = Self::compute_center_bg_means(table, bg_idxs, &q_refs);
         let dots = table.dot_subset_multi(cand_idxs, &q_refs);
         let k = p_vecs.len();
         let mut sims = vec![0.0f32; k];
@@ -1229,7 +1337,12 @@ impl RecommenderEngine {
             for c in 0..k {
                 sims[c] = dots[c][i];
             }
-            *sc += alpha * profile_affinity_from_sims(&sims, p_ws);
+            let aff = profile_affinity_from_sims(&sims, p_ws, Some(&bg_means));
+            // Adaptive gating: out-of-profile exploratory seeds (aff <= 0.15) are not hijacked,
+            // while in-profile candidates get convex scale-preserving blending.
+            let gate = ((aff - 0.15) / 0.30).clamp(0.0, 1.0);
+            let eff = alpha * gate;
+            *sc = (1.0 - eff) * *sc + eff * aff;
         }
     }
 
@@ -1576,6 +1689,30 @@ impl RecommenderEngine {
         if k_eff == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+        let is_profile_multi =
+            pos.len() > 1 && pos.iter().all(|p| p.seed_type == SeedType::ProfileCenter);
+
+        if is_profile_multi {
+            // Probe ALL profile centers with weight-proportional budgets + floor,
+            // skipping the averaged q_vec probe and dead q_vec dot-product sort.
+            let mut raw_idxs: Vec<usize> = Vec::new();
+            let mut seen: HashSet<usize> = HashSet::new();
+            let min_per_center = (k_eff / pos.len()).clamp(120, 450).min(mat.n_rows());
+            let total_budget = (k_eff * 2).min(mat.n_rows());
+            for rs in pos {
+                let per_k = ((total_budget as f32 * rs.weight).round() as usize)
+                    .max(min_per_center)
+                    .min(mat.n_rows());
+                for idx in ann.search_candidates(&rs.vector, per_k)? {
+                    if seen.insert(idx) {
+                        raw_idxs.push(idx);
+                    }
+                }
+            }
+            let n = raw_idxs.len();
+            return Ok((raw_idxs, vec![0.0; n]));
+        }
+
         let mut raw_idxs = ann.search_candidates(q_vec, k_eff)?;
 
         // Multi-probe union for multi-seed queries: probe up to 4 highest-weighted
@@ -1592,14 +1729,14 @@ impl RecommenderEngine {
                     }
                 }
             }
+            let n = raw_idxs.len();
+            return Ok((raw_idxs, vec![0.0; n]));
         }
 
         let raw_scores = mat.dot_subset(&raw_idxs, q_vec);
         let mut pairs: Vec<(usize, f32)> = raw_idxs.into_iter().zip(raw_scores).collect();
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        if pos.len() <= 1 {
-            pairs.truncate(k_eff);
-        }
+        pairs.truncate(k_eff);
         let (idxs, scores): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
         Ok((idxs, scores))
     }
@@ -1683,7 +1820,7 @@ impl RecommenderEngine {
         if let Some(ref af) = opts.audio_filters {
             af.validate().map_err(RecError::InvalidRequest)?;
         }
-        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile) =
+        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let Some(q_vec) = query_opt else {
             return Ok(RecordingRecommendationResponse {
@@ -1695,7 +1832,9 @@ impl RecommenderEngine {
             });
         };
 
-        let basis = if pos.len() == 1 && neg.is_empty() {
+        let basis = if is_seedless_profile {
+            "profile".to_string()
+        } else if pos.len() == 1 && neg.is_empty() {
             pos[0].basis.clone()
         } else {
             "multi".to_string()
@@ -1766,7 +1905,10 @@ impl RecommenderEngine {
                     .is_some_and(|am| has_worship_genres(&am.genres))
             });
 
-        let mut pool_k = self.track_ids.len().min((opts.limit * 15).max(500));
+        let mut pool_k = self
+            .track_ids
+            .len()
+            .min((opts.limit * 15).max(500) + opts.exclude_recording_mbids.len().min(1500));
         if active_audio || vibe_dec_range.is_some() || suppress_worship {
             pool_k = self.track_ids.len().min(pool_k.max(5000));
         }
@@ -1783,7 +1925,17 @@ impl RecommenderEngine {
             });
         }
 
-        let mut scores = if pos.len() > 1 || !neg.is_empty() {
+        let mut scores = if is_seedless_profile {
+            self.score_profile_and_neg(
+                &self.track_emb,
+                &self.bg_track_idxs,
+                &cand_idxs,
+                &pos,
+                &neg,
+                opts.neg_beta,
+                opts.neg_tau,
+            )
+        } else if pos.len() > 1 || !neg.is_empty() {
             self.score_multi_and_neg(
                 &base_scores,
                 &self.track_emb,
@@ -1801,6 +1953,7 @@ impl RecommenderEngine {
             Self::apply_profile_boost(
                 &mut scores,
                 &self.track_emb,
+                &self.bg_track_idxs,
                 &cand_idxs,
                 p_vecs,
                 p_ws,
@@ -2037,7 +2190,7 @@ impl RecommenderEngine {
                 "release_year_min must be <= release_year_max".into(),
             ));
         }
-        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile) =
+        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let Some(query) = query_opt else {
             return Ok(ReleaseGroupRecommendationResponse {
@@ -2165,41 +2318,70 @@ impl RecommenderEngine {
         }
 
         let has_year_filter = opts.release_year_min.is_some() || opts.release_year_max.is_some();
-        let lp_k = self.album_lp_ids.len().min((opts.limit * 45).max(
-            if has_year_filter || vibe_dec_range.is_some() {
+        let lp_k = self.album_lp_ids.len().min(
+            (opts.limit * 45).max(if has_year_filter || vibe_dec_range.is_some() {
                 3000
             } else {
                 900
-            },
-        ));
-        let mut raw_lp_keys = self.album_lp_ann.search_candidates(&query, lp_k)?;
-        if pos.len() > 1 {
-            let mut seen: HashSet<usize> = raw_lp_keys.iter().copied().collect();
-            let mut ranked_pos: Vec<usize> = (0..pos.len()).collect();
-            ranked_pos.sort_by(|&a, &b| pos[b].weight.total_cmp(&pos[a].weight));
-            let per_probe_k = (lp_k / 3).clamp(150, 600).min(self.album_lp_ids.len());
-            for &pi in ranked_pos.iter().take(4) {
-                for key in self
-                    .album_lp_ann
-                    .search_candidates(&pos[pi].vector, per_probe_k)?
-                {
+            }) + opts.exclude_release_group_mbids.len().min(1500),
+        );
+        let (idxs, base_scores): (Vec<usize>, Vec<f32>) = if is_seedless_profile && pos.len() > 1 {
+            // Probe ALL profile centers proportionally, skipping averaged q_vec and dead sort.
+            let mut raw_lp_keys: Vec<usize> = Vec::new();
+            let mut seen: HashSet<usize> = HashSet::new();
+            let min_per_center = (lp_k / pos.len()).clamp(150, 500).min(self.album_lp_ids.len());
+            let total_budget = (lp_k * 2).min(self.album_lp_ids.len());
+            for rs in &pos {
+                let per_k = ((total_budget as f32 * rs.weight).round() as usize)
+                    .max(min_per_center)
+                    .min(self.album_lp_ids.len());
+                for key in self.album_lp_ann.search_candidates(&rs.vector, per_k)? {
                     if seen.insert(key) {
                         raw_lp_keys.push(key);
                     }
                 }
             }
-        }
-        let main_idxs: Vec<usize> = raw_lp_keys
-            .into_iter()
-            .filter_map(|k| self.album_lp_to_main_idx.get(k).copied().flatten())
-            .collect();
-        let raw_scores = self.album_emb.dot_subset(&main_idxs, &query);
-        let mut pairs: Vec<(usize, f32)> = main_idxs.into_iter().zip(raw_scores).collect();
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-        if pos.len() <= 1 {
-            pairs.truncate(lp_k);
-        }
-        let (idxs, base_scores): (Vec<usize>, Vec<f32>) = pairs.into_iter().unzip();
+            let main_idxs: Vec<usize> = raw_lp_keys
+                .into_iter()
+                .filter_map(|k| self.album_lp_to_main_idx.get(k).copied().flatten())
+                .collect();
+            let n = main_idxs.len();
+            (main_idxs, vec![0.0; n])
+        } else {
+            let mut raw_lp_keys = self.album_lp_ann.search_candidates(&query, lp_k)?;
+            if pos.len() > 1 {
+                let mut seen: HashSet<usize> = raw_lp_keys.iter().copied().collect();
+                let mut ranked_pos: Vec<usize> = (0..pos.len()).collect();
+                ranked_pos.sort_by(|&a, &b| pos[b].weight.total_cmp(&pos[a].weight));
+                let per_probe_k = (lp_k / 3).clamp(150, 600).min(self.album_lp_ids.len());
+                for &pi in ranked_pos.iter().take(4) {
+                    for key in self
+                        .album_lp_ann
+                        .search_candidates(&pos[pi].vector, per_probe_k)?
+                    {
+                        if seen.insert(key) {
+                            raw_lp_keys.push(key);
+                        }
+                    }
+                }
+                let main_idxs: Vec<usize> = raw_lp_keys
+                    .into_iter()
+                    .filter_map(|k| self.album_lp_to_main_idx.get(k).copied().flatten())
+                    .collect();
+                let n = main_idxs.len();
+                (main_idxs, vec![0.0; n])
+            } else {
+                let main_idxs: Vec<usize> = raw_lp_keys
+                    .into_iter()
+                    .filter_map(|k| self.album_lp_to_main_idx.get(k).copied().flatten())
+                    .collect();
+                let raw_scores = self.album_emb.dot_subset(&main_idxs, &query);
+                let mut pairs: Vec<(usize, f32)> = main_idxs.into_iter().zip(raw_scores).collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                pairs.truncate(lp_k);
+                pairs.into_iter().unzip()
+            }
+        };
 
         if idxs.is_empty() {
             return Ok(ReleaseGroupRecommendationResponse {
@@ -2210,7 +2392,17 @@ impl RecommenderEngine {
             });
         }
 
-        let mut scores = if pos.len() > 1 || !neg.is_empty() {
+        let mut scores = if is_seedless_profile {
+            self.score_profile_and_neg(
+                &self.album_emb,
+                &self.bg_album_idxs,
+                &idxs,
+                &pos,
+                &neg,
+                0.65,
+                0.12,
+            )
+        } else if pos.len() > 1 || !neg.is_empty() {
             self.score_multi_and_neg(
                 &base_scores,
                 &self.album_emb,
@@ -2228,6 +2420,7 @@ impl RecommenderEngine {
             Self::apply_profile_boost(
                 &mut scores,
                 &self.album_emb,
+                &self.bg_album_idxs,
                 &idxs,
                 p_vecs,
                 p_ws,
@@ -2470,7 +2663,7 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &ArtistRecommendOptions,
     ) -> Result<ArtistRecommendationResponse> {
-        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile) =
+        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let Some(query) = query_opt else {
             return Ok(ArtistRecommendationResponse {
@@ -2562,6 +2755,9 @@ impl RecommenderEngine {
                     eff_min_fol = eff_min_fol.max(250);
                     min_prim_tracks = 5;
                 }
+            } else if is_seedless_profile {
+                eff_min_fol = eff_min_fol.max(1000);
+                min_prim_tracks = 5;
             } else {
                 eff_min_fol = eff_min_fol.max(250);
             }
@@ -2577,7 +2773,7 @@ impl RecommenderEngine {
                 (opts.limit * 60).max(1200)
             } else {
                 (opts.limit * 10).max(1200)
-            },
+            } + opts.exclude_artist_mbids.len().min(1500),
         );
         let (idxs, base_scores) =
             self.search_ann(&query, &pos, &self.artist_emb, &self.artist_ann, cand_k)?;
@@ -2590,7 +2786,17 @@ impl RecommenderEngine {
             });
         }
 
-        let mut scores = if pos.len() > 1 || !neg.is_empty() {
+        let mut scores = if is_seedless_profile {
+            self.score_profile_and_neg(
+                &self.artist_emb,
+                &self.bg_artist_idxs,
+                &idxs,
+                &pos,
+                &neg,
+                0.65,
+                0.12,
+            )
+        } else if pos.len() > 1 || !neg.is_empty() {
             self.score_multi_and_neg(
                 &base_scores,
                 &self.artist_emb,
@@ -2608,6 +2814,7 @@ impl RecommenderEngine {
             Self::apply_profile_boost(
                 &mut scores,
                 &self.artist_emb,
+                &self.bg_artist_idxs,
                 &idxs,
                 p_vecs,
                 p_ws,
@@ -2616,7 +2823,8 @@ impl RecommenderEngine {
         }
 
         if opts.peer_scale
-            && (!seed_pops.is_empty()
+            && (is_seedless_profile
+                || !seed_pops.is_empty()
                 || !seed_genre_tokens.is_empty()
                 || !seed_musicology.is_empty())
         {
@@ -2969,14 +3177,14 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankRecordingsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile) =
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
-        let basis = if resolved_info.len() == 1 {
+        let basis = if is_seedless_profile {
+            "profile".to_string()
+        } else if resolved_info.len() == 1 {
             resolved_info[0].basis.clone()
         } else if !resolved_info.is_empty() {
             "multi_seed".to_string()
-        } else if q_opt.is_some() {
-            "profile".to_string()
         } else {
             "none".to_string()
         };
@@ -3023,8 +3231,18 @@ impl RecommenderEngine {
             });
         }
 
-        let mut raw_scores = self
-            .score_rows_with_bg(
+        let mut raw_scores = if is_seedless_profile {
+            self.score_profile_and_neg(
+                &self.track_emb,
+                &self.bg_track_idxs,
+                &cand_idxs,
+                &pos,
+                &neg,
+                opts.neg_beta,
+                opts.neg_tau,
+            )
+        } else {
+            self.score_rows_with_bg(
                 &self.track_emb,
                 &self.bg_track_idxs,
                 &cand_idxs,
@@ -3033,11 +3251,13 @@ impl RecommenderEngine {
                 &neg,
                 opts,
             )
-            .scores;
+            .scores
+        };
         if let Some((ref p_vecs, ref p_ws)) = boost_profile {
             Self::apply_profile_boost(
                 &mut raw_scores,
                 &self.track_emb,
+                &self.bg_track_idxs,
                 &cand_idxs,
                 p_vecs,
                 p_ws,
@@ -3183,7 +3403,7 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankReleaseGroupsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile) =
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
@@ -3226,8 +3446,18 @@ impl RecommenderEngine {
             });
         }
 
-        let mut scores = self
-            .score_rows_with_bg(
+        let mut scores = if is_seedless_profile {
+            self.score_profile_and_neg(
+                &self.album_emb,
+                &self.bg_album_idxs,
+                &cand_idxs,
+                &pos,
+                &neg,
+                opts.neg_beta,
+                opts.neg_tau,
+            )
+        } else {
+            self.score_rows_with_bg(
                 &self.album_emb,
                 &self.bg_album_idxs,
                 &cand_idxs,
@@ -3236,11 +3466,13 @@ impl RecommenderEngine {
                 &neg,
                 opts,
             )
-            .scores;
+            .scores
+        };
         if let Some((ref p_vecs, ref p_ws)) = boost_profile {
             Self::apply_profile_boost(
                 &mut scores,
                 &self.album_emb,
+                &self.bg_album_idxs,
                 &cand_idxs,
                 p_vecs,
                 p_ws,
@@ -3374,7 +3606,7 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankArtistsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile) =
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
@@ -3417,8 +3649,18 @@ impl RecommenderEngine {
             });
         }
 
-        let mut scores = self
-            .score_rows_with_bg(
+        let mut scores = if is_seedless_profile {
+            self.score_profile_and_neg(
+                &self.artist_emb,
+                &self.bg_artist_idxs,
+                &cand_idxs,
+                &pos,
+                &neg,
+                opts.neg_beta,
+                opts.neg_tau,
+            )
+        } else {
+            self.score_rows_with_bg(
                 &self.artist_emb,
                 &self.bg_artist_idxs,
                 &cand_idxs,
@@ -3427,11 +3669,13 @@ impl RecommenderEngine {
                 &neg,
                 opts,
             )
-            .scores;
+            .scores
+        };
         if let Some((ref p_vecs, ref p_ws)) = boost_profile {
             Self::apply_profile_boost(
                 &mut scores,
                 &self.artist_emb,
+                &self.bg_artist_idxs,
                 &cand_idxs,
                 p_vecs,
                 p_ws,

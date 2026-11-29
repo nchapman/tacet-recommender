@@ -818,27 +818,26 @@ async fn build_profile_handler(
         ));
     }
     let mut items = Vec::with_capacity(total);
-    for s in body.release_groups {
-        items.push(SeedSpec {
-            entity_type: SeedType::ReleaseGroup,
-            value: s.value,
-            weight: s.weight,
-        });
-    }
-    for s in body.recordings {
-        items.push(SeedSpec {
-            entity_type: SeedType::Recording,
-            value: s.value,
-            weight: s.weight,
-        });
-    }
-    for s in body.artists {
-        items.push(SeedSpec {
-            entity_type: SeedType::Artist,
-            value: s.value,
-            weight: s.weight,
-        });
-    }
+    let mut push_items = |ty: SeedType, group: Vec<WeightedSeed>| -> Result<(), ApiError> {
+        for s in group {
+            if !s.weight.is_finite() || !(0.0..=10.0).contains(&s.weight) {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_weight",
+                    "profile item weight must be finite and in [0, 10]".into(),
+                ));
+            }
+            items.push(SeedSpec {
+                entity_type: ty,
+                value: s.value,
+                weight: s.weight,
+            });
+        }
+        Ok(())
+    };
+    push_items(SeedType::ReleaseGroup, body.release_groups)?;
+    push_items(SeedType::Recording, body.recordings)?;
+    push_items(SeedType::Artist, body.artists)?;
     let opts = tacet_rec::BuildProfileOptions {
         k: body.k.map(|k| k.clamp(1, 16)),
         max_clusters: body.max_clusters.clamp(1, 16),
@@ -1841,7 +1840,49 @@ mod tests {
             Method::POST,
             "/v1/recommend/recordings",
             Some(serde_json::json!({
-                "profile": {"model_version": "v0", "dim": 999, "centers": [{"weight": 1.0, "vector": [0.0]}]}
+                "profile": {"model_version": "synthetic-test", "dim": 999, "centers": [{"weight": 1.0, "vector": [0.0]}]}
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Mismatched profile model_version -> 400 BAD_REQUEST
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/recordings",
+            Some(serde_json::json!({
+                "profile": {"model_version": "stale-v0", "dim": 16, "centers": [{"weight": 1.0, "vector": vec![0.0; 16]}]}
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Unresolved seed + valid profile must NOT silently fall back to seedless "For You"
+        let (st, _, unres_prof) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/release-groups",
+            Some(serde_json::json!({
+                "release_groups": [{"value": "DefinitelyNotARealAlbumMBID", "weight": 1.0}],
+                "profile": profile
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(unres_prof["release_groups"].as_array().unwrap().is_empty());
+        assert_eq!(unres_prof["unresolved_seeds"].as_array().unwrap().len(), 1);
+
+        // Out-of-range profile item weight -> 400 BAD_REQUEST
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/profile/build",
+            Some(serde_json::json!({
+                "release_groups": [{"value": RG_1, "weight": 100.0}]
             })),
             Some("secret-key"),
         )

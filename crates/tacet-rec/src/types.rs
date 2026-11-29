@@ -21,6 +21,7 @@ pub enum SeedType {
     Genre,
     Mood,
     ColdRecording,
+    ProfileCenter,
 }
 
 impl SeedType {
@@ -32,6 +33,7 @@ impl SeedType {
             SeedType::Genre => "genre",
             SeedType::Mood => "mood",
             SeedType::ColdRecording => "cold_recording",
+            SeedType::ProfileCenter => "profile_center",
         }
     }
 }
