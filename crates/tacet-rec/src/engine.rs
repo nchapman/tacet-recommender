@@ -11,16 +11,17 @@ use crate::hygiene::{
 use crate::ids::EntityIdTable;
 use crate::math::{dot_f32, l2_normalize_inplace};
 use crate::npy::MmapNpy;
+use crate::profile::{profile_affinity_from_sims, spherical_kmeans};
 use crate::search::SearchIndex;
 use crate::sqlite::MetadataStore;
 use crate::types::{
-    ArtistItem, ArtistRecommendOptions, ArtistRecommendationResponse, ArtistRef, BundleStats,
-    ColdRecordingSeed, GenreCount, RecordingItem, RecordingRecommendOptions,
-    RecordingRecommendationResponse, ReleaseGroupItem, ReleaseGroupRecommendOptions,
-    ReleaseGroupRecommendationResponse, RerankArtistsResponse, RerankOptions,
-    RerankRecordingsResponse, RerankReleaseGroupsResponse, ResolveQuery, ResolveResponse,
-    ResolveResultItem, ResolvedSeedInfo, SearchEntityType, SearchItem, SearchResponse, SeedSpec,
-    SeedType, UnresolvedSeed,
+    ArtistItem, ArtistRecommendOptions, ArtistRecommendationResponse, ArtistRef,
+    BuildProfileOptions, BuildProfileResponse, BundleStats, ColdRecordingSeed, GenreCount,
+    ProfileCenter, RecordingItem, RecordingRecommendOptions, RecordingRecommendationResponse,
+    ReleaseGroupItem, ReleaseGroupRecommendOptions, ReleaseGroupRecommendationResponse,
+    RerankArtistsResponse, RerankOptions, RerankRecordingsResponse, RerankReleaseGroupsResponse,
+    ResolveQuery, ResolveResponse, ResolveResultItem, ResolvedSeedInfo, SearchEntityType,
+    SearchItem, SearchResponse, SeedSpec, SeedType, TasteProfile, UnresolvedSeed,
 };
 use crate::vibe::OnnxVibeEncoder;
 use serde::Deserialize;
@@ -1023,6 +1024,215 @@ impl RecommenderEngine {
         }
     }
 
+    /// Build a stateless multi-interest `TasteProfile` (centers of gravity) from a user's
+    /// library items (release groups, loved recordings, and/or followed artists).
+    pub fn build_profile(
+        &self,
+        items: &[SeedSpec],
+        opts: &BuildProfileOptions,
+    ) -> Result<BuildProfileResponse> {
+        let mut seen: HashSet<(SeedType, String)> = HashSet::new();
+        let mut vecs: Vec<Vec<f32>> = Vec::new();
+        let mut weights: Vec<f32> = Vec::new();
+        let mut unresolved_items: Vec<UnresolvedSeed> = Vec::new();
+
+        for item in items {
+            let trimmed = item.value.trim();
+            if trimmed.is_empty() || item.weight <= 0.0 || !item.weight.is_finite() {
+                continue;
+            }
+            if let Some(rs) = self.resolve_seed(item) {
+                let dedup_key = (
+                    rs.seed_type,
+                    rs.resolved_entity_id
+                        .clone()
+                        .unwrap_or_else(|| trimmed.to_lowercase()),
+                );
+                if seen.insert(dedup_key) {
+                    vecs.push(rs.vector);
+                    weights.push(item.weight);
+                }
+            } else {
+                unresolved_items.push(UnresolvedSeed {
+                    seed_type: item.entity_type.as_str().to_string(),
+                    value: trimmed.to_string(),
+                });
+            }
+        }
+
+        let resolved_count = vecs.len();
+        let unresolved_count = unresolved_items.len();
+        let raw_clusters = spherical_kmeans(&vecs, &weights, opts.k, opts.max_clusters.clamp(1, 16));
+
+        // Auto-label each cluster with its top-3 nearest genres from genre_emb.
+        let centers: Vec<ProfileCenter> = if raw_clusters.is_empty() {
+            Vec::new()
+        } else {
+            let genre_idxs: Vec<usize> = (0..self.genre_ids.len()).collect();
+            let center_refs: Vec<&[f32]> =
+                raw_clusters.iter().map(|c| c.vector.as_slice()).collect();
+            let g_dots = if genre_idxs.is_empty() {
+                Vec::new()
+            } else {
+                self.genre_emb.dot_subset_multi(&genre_idxs, &center_refs)
+            };
+            raw_clusters
+                .into_iter()
+                .enumerate()
+                .map(|(ci, rc)| {
+                    let top_genres = if let Some(sims) = g_dots.get(ci) {
+                        let mut pairs: Vec<(usize, f32)> =
+                            sims.iter().copied().enumerate().collect();
+                        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        pairs
+                            .into_iter()
+                            .take(3)
+                            .map(|(gi, _)| self.genre_ids[gi].clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    ProfileCenter {
+                        weight: rc.weight,
+                        vector: rc.vector,
+                        top_genres,
+                        item_count: rc.item_count,
+                    }
+                })
+                .collect()
+        };
+
+        Ok(BuildProfileResponse {
+            profile: TasteProfile {
+                model_version: self.model_version.clone(),
+                dim: self.dim,
+                centers,
+                item_count: resolved_count,
+            },
+            resolved_count,
+            unresolved_count,
+            unresolved_items,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn validate_profile(
+        &self,
+        profile: Option<&TasteProfile>,
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<f32>)>> {
+        let Some(p) = profile else {
+            return Ok(None);
+        };
+        if p.centers.is_empty() {
+            return Ok(None);
+        }
+        if p.dim != self.dim {
+            return Err(RecError::InvalidRequest(format!(
+                "Profile dim {} does not match engine dim {} (model {}); rebuild profile",
+                p.dim, self.dim, self.model_version
+            )));
+        }
+        let mut vecs = Vec::with_capacity(p.centers.len());
+        let mut ws = Vec::with_capacity(p.centers.len());
+        for c in &p.centers {
+            if c.vector.len() != self.dim {
+                return Err(RecError::InvalidRequest(format!(
+                    "Profile center vector length {} does not match engine dim {}",
+                    c.vector.len(),
+                    self.dim
+                )));
+            }
+            let mut v = c.vector.clone();
+            l2_normalize_inplace(&mut v);
+            vecs.push(v);
+            ws.push(if c.weight.is_finite() && c.weight > 0.0 {
+                c.weight
+            } else {
+                1.0
+            });
+        }
+        let w_sum: f32 = ws.iter().sum::<f32>().max(1e-8);
+        for w in &mut ws {
+            *w /= w_sum;
+        }
+        Ok(Some((vecs, ws)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_seeds_or_profile(
+        &self,
+        seeds: &[SeedSpec],
+        cold_recordings: &[ColdRecordingSeed],
+        profile: Option<&TasteProfile>,
+    ) -> Result<(
+        Option<Vec<f32>>,
+        Vec<ResolvedSeed>,
+        Vec<ResolvedSeed>,
+        Vec<ResolvedSeedInfo>,
+        Vec<UnresolvedSeed>,
+        Option<(Vec<Vec<f32>>, Vec<f32>)>,
+    )> {
+        let prepared_profile = self.validate_profile(profile)?;
+        let (mut query_opt, mut pos, neg, resolved_info, unresolved) =
+            self.resolve_all_seeds(seeds, cold_recordings);
+
+        // Seedless "For You" mode: when no positive seeds are given, use profile centers as positive seeds.
+        let boost_profile = if query_opt.is_none() {
+            if let Some((p_vecs, p_ws)) = prepared_profile {
+                let mut q = vec![0.0f32; self.dim];
+                for (i, (v, w)) in p_vecs.into_iter().zip(p_ws).enumerate() {
+                    for (a, &b) in q.iter_mut().zip(v.iter()) {
+                        *a += w * b;
+                    }
+                    pos.push(ResolvedSeed {
+                        vector: v,
+                        weight: w,
+                        basis: "profile".to_string(),
+                        exclude_track_id: None,
+                        resolved_entity_id: None,
+                        seed_type: SeedType::Mood,
+                        raw_value: format!("profile_center_{i}"),
+                    });
+                }
+                l2_normalize_inplace(&mut q);
+                if !neg.is_empty() {
+                    apply_orthogonal_negative_projection(&mut q, &neg);
+                    l2_normalize_inplace(&mut q);
+                }
+                query_opt = Some(q);
+            }
+            None
+        } else {
+            prepared_profile
+        };
+
+        Ok((query_opt, pos, neg, resolved_info, unresolved, boost_profile))
+    }
+
+    fn apply_profile_boost(
+        scores: &mut [f32],
+        table: &EmbeddingTable,
+        cand_idxs: &[usize],
+        p_vecs: &[Vec<f32>],
+        p_ws: &[f32],
+        personalization: f32,
+    ) {
+        let alpha = personalization.clamp(0.0, 0.6);
+        if alpha <= 1e-5 || cand_idxs.is_empty() || p_vecs.is_empty() {
+            return;
+        }
+        let q_refs: Vec<&[f32]> = p_vecs.iter().map(|v| v.as_slice()).collect();
+        let dots = table.dot_subset_multi(cand_idxs, &q_refs);
+        let k = p_vecs.len();
+        let mut sims = vec![0.0f32; k];
+        for (i, sc) in scores.iter_mut().enumerate() {
+            for c in 0..k {
+                sims[c] = dots[c][i];
+            }
+            *sc += alpha * profile_affinity_from_sims(&sims, p_ws);
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     fn resolve_all_seeds(
         &self,
@@ -1473,8 +1683,8 @@ impl RecommenderEngine {
         if let Some(ref af) = opts.audio_filters {
             af.validate().map_err(RecError::InvalidRequest)?;
         }
-        let (query_opt, pos, neg, resolved_info, unresolved) =
-            self.resolve_all_seeds(seeds, cold_recordings);
+        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile) =
+            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let Some(q_vec) = query_opt else {
             return Ok(RecordingRecommendationResponse {
                 model_version: self.model_version.clone(),
@@ -1587,6 +1797,16 @@ impl RecommenderEngine {
         } else {
             base_scores
         };
+        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
+            Self::apply_profile_boost(
+                &mut scores,
+                &self.track_emb,
+                &cand_idxs,
+                p_vecs,
+                p_ws,
+                opts.personalization,
+            );
+        }
 
         // Track-level adjustments: acclaim, live-variant penalty, decade alignment, novelty
         for (j, &t_idx) in cand_idxs.iter().enumerate() {
@@ -1817,8 +2037,8 @@ impl RecommenderEngine {
                 "release_year_min must be <= release_year_max".into(),
             ));
         }
-        let (query_opt, pos, neg, resolved_info, unresolved) =
-            self.resolve_all_seeds(seeds, cold_recordings);
+        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile) =
+            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let Some(query) = query_opt else {
             return Ok(ReleaseGroupRecommendationResponse {
                 model_version: self.model_version.clone(),
@@ -2004,6 +2224,16 @@ impl RecommenderEngine {
         } else {
             base_scores
         };
+        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
+            Self::apply_profile_boost(
+                &mut scores,
+                &self.album_emb,
+                &idxs,
+                p_vecs,
+                p_ws,
+                opts.personalization,
+            );
+        }
 
         if opts.peer_scale && studio_lp_mode {
             for (j, &raw_idx) in idxs.iter().enumerate() {
@@ -2240,8 +2470,8 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &ArtistRecommendOptions,
     ) -> Result<ArtistRecommendationResponse> {
-        let (query_opt, pos, neg, resolved_info, unresolved) =
-            self.resolve_all_seeds(seeds, cold_recordings);
+        let (query_opt, pos, neg, resolved_info, unresolved, boost_profile) =
+            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let Some(query) = query_opt else {
             return Ok(ArtistRecommendationResponse {
                 model_version: self.model_version.clone(),
@@ -2374,6 +2604,16 @@ impl RecommenderEngine {
         } else {
             base_scores
         };
+        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
+            Self::apply_profile_boost(
+                &mut scores,
+                &self.artist_emb,
+                &idxs,
+                p_vecs,
+                p_ws,
+                opts.personalization,
+            );
+        }
 
         if opts.peer_scale
             && (!seed_pops.is_empty()
@@ -2729,12 +2969,14 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankRecordingsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds) =
-            self.resolve_all_seeds(seeds, cold_recordings);
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile) =
+            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let basis = if resolved_info.len() == 1 {
             resolved_info[0].basis.clone()
         } else if !resolved_info.is_empty() {
             "multi_seed".to_string()
+        } else if q_opt.is_some() {
+            "profile".to_string()
         } else {
             "none".to_string()
         };
@@ -2792,6 +3034,16 @@ impl RecommenderEngine {
                 opts,
             )
             .scores;
+        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
+            Self::apply_profile_boost(
+                &mut raw_scores,
+                &self.track_emb,
+                &cand_idxs,
+                p_vecs,
+                p_ws,
+                opts.personalization,
+            );
+        }
 
         let needs_meta_upfront =
             opts.audio_filters.is_some() || opts.novelty.abs() > 1e-6 || opts.max_per_artist > 0;
@@ -2931,8 +3183,8 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankReleaseGroupsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds) =
-            self.resolve_all_seeds(seeds, cold_recordings);
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile) =
+            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
         let mut cand_idxs = Vec::new();
@@ -2974,7 +3226,7 @@ impl RecommenderEngine {
             });
         }
 
-        let scores = self
+        let mut scores = self
             .score_rows_with_bg(
                 &self.album_emb,
                 &self.bg_album_idxs,
@@ -2985,6 +3237,16 @@ impl RecommenderEngine {
                 opts,
             )
             .scores;
+        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
+            Self::apply_profile_boost(
+                &mut scores,
+                &self.album_emb,
+                &cand_idxs,
+                p_vecs,
+                p_ws,
+                opts.personalization,
+            );
+        }
 
         let needs_meta_upfront = opts.max_per_artist > 0;
         let mut kept: Vec<(usize, String, f32, Option<Arc<crate::sqlite::AlbumMeta>>)> = (0
@@ -3112,8 +3374,8 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankArtistsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds) =
-            self.resolve_all_seeds(seeds, cold_recordings);
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile) =
+            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
         let mut cand_idxs = Vec::new();
@@ -3155,7 +3417,7 @@ impl RecommenderEngine {
             });
         }
 
-        let scores = self
+        let mut scores = self
             .score_rows_with_bg(
                 &self.artist_emb,
                 &self.bg_artist_idxs,
@@ -3166,6 +3428,16 @@ impl RecommenderEngine {
                 opts,
             )
             .scores;
+        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
+            Self::apply_profile_boost(
+                &mut scores,
+                &self.artist_emb,
+                &cand_idxs,
+                p_vecs,
+                p_ws,
+                opts.personalization,
+            );
+        }
 
         let mut kept: Vec<(usize, String, f32)> = (0..cand_idxs.len())
             .map(|i| (cand_idxs[i], cand_ids[i].clone(), scores[i]))

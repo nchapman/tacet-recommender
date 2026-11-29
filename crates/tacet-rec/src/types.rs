@@ -12,7 +12,7 @@ fn default_weight() -> f32 {
     1.0
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeedType {
     Recording,
@@ -298,6 +298,8 @@ pub struct RecordingRecommendOptions {
     pub neg_tau: f32,
     pub exclude_recording_mbids: Vec<String>,
     pub audio_filters: Option<AudioFilters>,
+    pub profile: Option<TasteProfile>,
+    pub personalization: f32,
 }
 
 impl Default for RecordingRecommendOptions {
@@ -314,6 +316,8 @@ impl Default for RecordingRecommendOptions {
             neg_tau: 0.12,
             exclude_recording_mbids: Vec::new(),
             audio_filters: None,
+            profile: None,
+            personalization: 0.25,
         }
     }
 }
@@ -332,6 +336,8 @@ pub struct ReleaseGroupRecommendOptions {
     pub exclude_seed_artists: bool,
     pub diversity: f32,
     pub lse_temp: f32,
+    pub profile: Option<TasteProfile>,
+    pub personalization: f32,
 }
 
 impl Default for ReleaseGroupRecommendOptions {
@@ -349,6 +355,8 @@ impl Default for ReleaseGroupRecommendOptions {
             exclude_seed_artists: false,
             diversity: 0.35,
             lse_temp: 3.0,
+            profile: None,
+            personalization: 0.25,
         }
     }
 }
@@ -361,6 +369,8 @@ pub struct ArtistRecommendOptions {
     pub peer_scale: bool,
     pub diversity: f32,
     pub lse_temp: f32,
+    pub profile: Option<TasteProfile>,
+    pub personalization: f32,
 }
 
 impl Default for ArtistRecommendOptions {
@@ -372,6 +382,8 @@ impl Default for ArtistRecommendOptions {
             peer_scale: true,
             diversity: 0.35,
             lse_temp: 3.0,
+            profile: None,
+            personalization: 0.25,
         }
     }
 }
@@ -386,6 +398,8 @@ pub struct RerankOptions {
     pub neg_beta: f32,
     pub neg_tau: f32,
     pub audio_filters: Option<AudioFilters>,
+    pub profile: Option<TasteProfile>,
+    pub personalization: f32,
 }
 
 impl Default for RerankOptions {
@@ -399,8 +413,52 @@ impl Default for RerankOptions {
             neg_beta: 0.65,
             neg_tau: 0.12,
             audio_filters: None,
+            profile: None,
+            personalization: 0.25,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileCenter {
+    pub weight: f32,
+    pub vector: Vec<f32>,
+    #[serde(default)]
+    pub top_genres: Vec<String>,
+    #[serde(default)]
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TasteProfile {
+    pub model_version: String,
+    pub dim: usize,
+    pub centers: Vec<ProfileCenter>,
+    #[serde(default)]
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildProfileOptions {
+    pub k: Option<usize>,
+    pub max_clusters: usize,
+}
+
+impl Default for BuildProfileOptions {
+    fn default() -> Self {
+        Self {
+            k: None,
+            max_clusters: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildProfileResponse {
+    pub profile: TasteProfile,
+    pub resolved_count: usize,
+    pub unresolved_count: usize,
+    pub unresolved_items: Vec<UnresolvedSeed>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

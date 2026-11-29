@@ -7,6 +7,7 @@ pub mod hygiene;
 pub mod ids;
 pub mod math;
 pub mod npy;
+pub mod profile;
 pub mod search;
 pub mod sqlite;
 pub mod types;

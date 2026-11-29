@@ -248,6 +248,10 @@ struct RecommendRecordingsBody {
     #[serde(default)]
     exclude_recording_mbids: Vec<String>,
     audio_filters: Option<AudioFilters>,
+    #[serde(default)]
+    profile: Option<tacet_rec::TasteProfile>,
+    #[serde(default = "default_personalization")]
+    personalization: f32,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +288,10 @@ struct RecommendReleaseGroupsBody {
     exclude_seed_artists: bool,
     #[serde(default = "default_div_35")]
     diversity: f32,
+    #[serde(default)]
+    profile: Option<tacet_rec::TasteProfile>,
+    #[serde(default = "default_personalization")]
+    personalization: f32,
 }
 
 #[derive(Deserialize)]
@@ -310,6 +318,10 @@ struct RecommendArtistsBody {
     peer_scale: bool,
     #[serde(default = "default_div_35")]
     diversity: f32,
+    #[serde(default)]
+    profile: Option<tacet_rec::TasteProfile>,
+    #[serde(default = "default_personalization")]
+    personalization: f32,
 }
 
 #[derive(Deserialize)]
@@ -372,6 +384,32 @@ struct RerankBody {
     max_per_artist: usize,
     #[serde(default)]
     audio_filters: Option<AudioFilters>,
+    #[serde(default)]
+    profile: Option<tacet_rec::TasteProfile>,
+    #[serde(default = "default_personalization")]
+    personalization: f32,
+}
+
+#[derive(Deserialize)]
+struct BuildProfileBody {
+    #[serde(default)]
+    release_groups: Vec<WeightedSeed>,
+    #[serde(default)]
+    recordings: Vec<WeightedSeed>,
+    #[serde(default)]
+    artists: Vec<WeightedSeed>,
+    #[serde(default)]
+    k: Option<usize>,
+    #[serde(default = "default_max_clusters")]
+    max_clusters: usize,
+}
+
+fn default_personalization() -> f32 {
+    0.25
+}
+
+fn default_max_clusters() -> usize {
+    8
 }
 
 fn default_search_type() -> String {
@@ -414,6 +452,7 @@ fn collect_seeds(
     genres: Vec<WeightedSeed>,
     moods: Vec<WeightedSeed>,
     cold_recordings: &[ColdRecordingSeed],
+    has_profile: bool,
 ) -> Result<Vec<SeedSpec>, ApiError> {
     let mut seeds = Vec::with_capacity(
         recordings.len() + artists.len() + release_groups.len() + genres.len() + moods.len(),
@@ -441,21 +480,23 @@ fn collect_seeds(
     push_group(SeedType::Genre, genres)?;
     push_group(SeedType::Mood, moods)?;
 
-    if seeds.is_empty() && cold_recordings.is_empty() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "missing_seeds",
-            "At least one seed is required".into(),
-        ));
-    }
-    let has_pos =
-        seeds.iter().any(|s| s.weight > 0.0) || cold_recordings.iter().any(|c| c.weight > 0.0);
-    if !has_pos {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "missing_positive_seed",
-            "At least one positive-weight seed is required".into(),
-        ));
+    if !has_profile {
+        if seeds.is_empty() && cold_recordings.is_empty() {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "missing_seeds",
+                "At least one seed or profile is required".into(),
+            ));
+        }
+        let has_pos =
+            seeds.iter().any(|s| s.weight > 0.0) || cold_recordings.iter().any(|c| c.weight > 0.0);
+        if !has_pos {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "missing_positive_seed",
+                "At least one positive-weight seed or profile is required".into(),
+            ));
+        }
     }
     Ok(seeds)
 }
@@ -605,6 +646,7 @@ async fn recommend_recordings(
     State(state): State<AppState>,
     Json(body): Json<RecommendRecordingsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let has_profile = body.profile.as_ref().is_some_and(|p| !p.centers.is_empty());
     let seeds = collect_seeds(
         body.recordings,
         body.artists,
@@ -612,6 +654,7 @@ async fn recommend_recordings(
         body.genres,
         body.moods,
         &body.cold_recordings,
+        has_profile,
     )?;
     let opts = RecordingRecommendOptions {
         limit: body.limit.clamp(1, 200),
@@ -622,6 +665,8 @@ async fn recommend_recordings(
         diversity: body.diversity.clamp(0.0, 1.0),
         exclude_recording_mbids: body.exclude_recording_mbids,
         audio_filters: body.audio_filters,
+        profile: body.profile,
+        personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
     };
     let eng = state.engine.clone();
@@ -642,6 +687,7 @@ async fn recommend_release_groups(
     State(state): State<AppState>,
     Json(body): Json<RecommendReleaseGroupsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let has_profile = body.profile.as_ref().is_some_and(|p| !p.centers.is_empty());
     let seeds = collect_seeds(
         body.recordings,
         body.artists,
@@ -649,6 +695,7 @@ async fn recommend_release_groups(
         body.genres,
         body.moods,
         &body.cold_recordings,
+        has_profile,
     )?;
     let opts = ReleaseGroupRecommendOptions {
         limit: body.limit.clamp(1, 200),
@@ -662,6 +709,8 @@ async fn recommend_release_groups(
         peer_scale: body.peer_scale,
         exclude_seed_artists: body.exclude_seed_artists,
         diversity: body.diversity.clamp(0.0, 1.0),
+        profile: body.profile,
+        personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
     };
     let eng = state.engine.clone();
@@ -683,6 +732,7 @@ async fn recommend_artists(
     State(state): State<AppState>,
     Json(body): Json<RecommendArtistsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let has_profile = body.profile.as_ref().is_some_and(|p| !p.centers.is_empty());
     let seeds = collect_seeds(
         body.recordings,
         body.artists,
@@ -690,6 +740,7 @@ async fn recommend_artists(
         body.genres,
         body.moods,
         &body.cold_recordings,
+        has_profile,
     )?;
     let opts = ArtistRecommendOptions {
         limit: body.limit.clamp(1, 200),
@@ -697,6 +748,8 @@ async fn recommend_artists(
         min_followers: body.min_followers.max(0),
         peer_scale: body.peer_scale,
         diversity: body.diversity.clamp(0.0, 1.0),
+        profile: body.profile,
+        personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
     };
     let eng = state.engine.clone();
@@ -742,6 +795,66 @@ async fn recommend_next(
 }
 
 const MAX_RERANK_CANDIDATES: usize = 2000;
+const MAX_PROFILE_ITEMS: usize = 5000;
+
+async fn build_profile_handler(
+    State(state): State<AppState>,
+    Json(body): Json<BuildProfileBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let total = body.release_groups.len() + body.recordings.len() + body.artists.len();
+    if total == 0 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "missing_items",
+            "At least one release_group, recording, or artist is required to build a profile"
+                .into(),
+        ));
+    }
+    if total > MAX_PROFILE_ITEMS {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "too_many_items",
+            format!("Maximum {MAX_PROFILE_ITEMS} items per profile build request"),
+        ));
+    }
+    let mut items = Vec::with_capacity(total);
+    for s in body.release_groups {
+        items.push(SeedSpec {
+            entity_type: SeedType::ReleaseGroup,
+            value: s.value,
+            weight: s.weight,
+        });
+    }
+    for s in body.recordings {
+        items.push(SeedSpec {
+            entity_type: SeedType::Recording,
+            value: s.value,
+            weight: s.weight,
+        });
+    }
+    for s in body.artists {
+        items.push(SeedSpec {
+            entity_type: SeedType::Artist,
+            value: s.value,
+            weight: s.weight,
+        });
+    }
+    let opts = tacet_rec::BuildProfileOptions {
+        k: body.k.map(|k| k.clamp(1, 16)),
+        max_clusters: body.max_clusters.clamp(1, 16),
+    };
+    let eng = state.engine.clone();
+    let resp = tokio::task::spawn_blocking(move || eng.build_profile(&items, &opts))
+        .await
+        .map_err(|e| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })??;
+    Ok(Json(serde_json::to_value(resp).unwrap()))
+}
 
 fn build_rerank_opts(body: &RerankBody) -> Result<tacet_rec::RerankOptions, ApiError> {
     if body.candidates.len() > MAX_RERANK_CANDIDATES {
@@ -757,6 +870,8 @@ fn build_rerank_opts(body: &RerankBody) -> Result<tacet_rec::RerankOptions, ApiE
         novelty: body.novelty.clamp(-1.0, 2.0),
         max_per_artist: body.max_per_artist.min(100),
         audio_filters: body.audio_filters.clone(),
+        profile: body.profile.clone(),
+        personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
     })
 }
@@ -766,6 +881,7 @@ async fn rerank_recordings(
     Json(body): Json<RerankBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let opts = build_rerank_opts(&body)?;
+    let has_profile = opts.profile.as_ref().is_some_and(|p| !p.centers.is_empty());
     let seeds = collect_seeds(
         body.recordings,
         body.artists,
@@ -773,6 +889,7 @@ async fn rerank_recordings(
         body.genres,
         body.moods,
         &body.cold_recordings,
+        has_profile,
     )?;
     let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || {
@@ -794,6 +911,7 @@ async fn rerank_release_groups(
     Json(body): Json<RerankBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let opts = build_rerank_opts(&body)?;
+    let has_profile = opts.profile.as_ref().is_some_and(|p| !p.centers.is_empty());
     let seeds = collect_seeds(
         body.recordings,
         body.artists,
@@ -801,6 +919,7 @@ async fn rerank_release_groups(
         body.genres,
         body.moods,
         &body.cold_recordings,
+        has_profile,
     )?;
     let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || {
@@ -822,6 +941,7 @@ async fn rerank_artists(
     Json(body): Json<RerankBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let opts = build_rerank_opts(&body)?;
+    let has_profile = opts.profile.as_ref().is_some_and(|p| !p.centers.is_empty());
     let seeds = collect_seeds(
         body.recordings,
         body.artists,
@@ -829,6 +949,7 @@ async fn rerank_artists(
         body.genres,
         body.moods,
         &body.cold_recordings,
+        has_profile,
     )?;
     let eng = state.engine.clone();
     let resp = tokio::task::spawn_blocking(move || {
@@ -864,7 +985,8 @@ fn build_router(state: AppState, enable_ui: bool) -> Router {
         .route("/v1/recommend/next", post(recommend_next))
         .route("/v1/rerank/recordings", post(rerank_recordings))
         .route("/v1/rerank/release-groups", post(rerank_release_groups))
-        .route("/v1/rerank/artists", post(rerank_artists));
+        .route("/v1/rerank/artists", post(rerank_artists))
+        .route("/v1/profile/build", post(build_profile_handler));
 
     let router = if enable_ui {
         router.fallback(serve_ui)
@@ -1657,6 +1779,69 @@ mod tests {
             Some(serde_json::json!({
                 "candidates": too_many,
                 "genres": [{"value": "shoegaze", "weight": 1.0}]
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // POST /v1/profile/build + seedless "For You" + personalized rerank + dim-mismatch 400
+        let (st, _, prof_json) = send_json(
+            &app,
+            Method::POST,
+            "/v1/profile/build",
+            Some(serde_json::json!({
+                "release_groups": [{"value": RG_1, "weight": 2.0}, {"value": RG_3, "weight": 1.0}],
+                "recordings": [{"value": REC_1, "weight": 1.0}],
+                "artists": [{"value": "NotARealArtist", "weight": 1.0}],
+                "k": 2
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(prof_json["resolved_count"], 3);
+        assert_eq!(prof_json["unresolved_count"], 1);
+        let profile = prof_json["profile"].clone();
+        assert!(!profile["centers"].as_array().unwrap().is_empty());
+
+        // Seedless "For You" recommendations using only the TasteProfile
+        let (st, _, fy_json) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/release-groups",
+            Some(serde_json::json!({
+                "profile": profile,
+                "limit": 5
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!fy_json["release_groups"].as_array().unwrap().is_empty());
+
+        // Seedless rerank using only the TasteProfile
+        let (st, _, fy_rr) = send_json(
+            &app,
+            Method::POST,
+            "/v1/rerank/artists",
+            Some(serde_json::json!({
+                "candidates": ["Ryo Fukui", "My Bloody Valentine"],
+                "profile": profile
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fy_rr["artists"].as_array().unwrap().len(), 2);
+
+        // Mismatched profile dim -> 400 BAD_REQUEST
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/recordings",
+            Some(serde_json::json!({
+                "profile": {"model_version": "v0", "dim": 999, "centers": [{"weight": 1.0, "vector": [0.0]}]}
             })),
             Some("secret-key"),
         )
