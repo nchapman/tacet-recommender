@@ -463,6 +463,7 @@ impl RecommenderEngine {
         }
     }
 
+    /// Return metadata and entity counts for the loaded bundle.
     pub fn stats(&self) -> BundleStats {
         BundleStats {
             model_version: self.model_version.clone(),
@@ -478,6 +479,7 @@ impl RecommenderEngine {
         }
     }
 
+    /// List all supported genre tags sorted by recording count descending.
     pub fn list_genres(&self) -> Vec<GenreCount> {
         let mut out: Vec<GenreCount> = self
             .genre_ids
@@ -499,14 +501,17 @@ impl RecommenderEngine {
         out
     }
 
+    /// Returns `true` if the natural-language Vibe ONNX encoder is available.
     pub fn has_vibe(&self) -> bool {
         self.vibe.is_some()
     }
 
+    /// Returns `true` if the ACARec cold-start audio projection model is available.
     pub fn has_acarec(&self) -> bool {
         self.acarec.is_some()
     }
 
+    /// Encode a natural-language mood/vibe prompt into an L2-normalized embedding vector.
     pub fn encode_vibe(&self, text: &str) -> Result<Vec<f32>> {
         let vibe = self
             .vibe
@@ -1741,6 +1746,7 @@ impl RecommenderEngine {
         Ok((idxs, scores))
     }
 
+    /// Find recordings similar to a single seed recording (MBID or ISRC).
     pub fn similar_recordings(
         &self,
         id: &str,
@@ -1754,6 +1760,7 @@ impl RecommenderEngine {
         self.recommend_recordings(&seeds, &[], opts)
     }
 
+    /// Find release groups (albums) similar to a single seed release group (MBID or UPC).
     pub fn similar_release_groups(
         &self,
         id: &str,
@@ -1767,6 +1774,7 @@ impl RecommenderEngine {
         self.recommend_release_groups(&seeds, &[], opts)
     }
 
+    /// Find artists similar to a single seed artist (MBID or name).
     pub fn similar_artists(
         &self,
         id: &str,
@@ -1780,6 +1788,8 @@ impl RecommenderEngine {
         self.recommend_artists(&seeds, &[], opts)
     }
 
+    /// Recommend next recordings given a session's recent listens (exponentially
+    /// recency-weighted) and skipped recordings (penalized with negative weight).
     pub fn recommend_next(
         &self,
         recent_recordings: &[String],
@@ -1811,6 +1821,8 @@ impl RecommenderEngine {
         self.recommend_recordings(&seeds, &[], opts)
     }
 
+    /// Recommend recordings from multi-entity weighted seeds, cold-start recordings,
+    /// and/or a stateless multi-interest [`TasteProfile`].
     pub fn recommend_recordings(
         &self,
         seeds: &[SeedSpec],
@@ -2177,6 +2189,8 @@ impl RecommenderEngine {
         })
     }
 
+    /// Recommend release groups (albums) from multi-entity weighted seeds, cold-start
+    /// recordings, and/or a stateless multi-interest [`TasteProfile`].
     pub fn recommend_release_groups(
         &self,
         seeds: &[SeedSpec],
@@ -2657,6 +2671,8 @@ impl RecommenderEngine {
         })
     }
 
+    /// Recommend artists from multi-entity weighted seeds, cold-start recordings,
+    /// and/or a stateless multi-interest [`TasteProfile`].
     pub fn recommend_artists(
         &self,
         seeds: &[SeedSpec],

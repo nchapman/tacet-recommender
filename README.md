@@ -2,7 +2,7 @@
 
 A fast, stateless, pure-Rust music recommendation engine and HTTP server built on **MusicBrainz-native** embeddings.
 
-Supports track, album, and artist similarity, multi-seed playlists with positive/negative weights, natural-language **vibe / mood search**, calibrated artist + vibe steering, diversity (MMR) & novelty controls, and cold-start track projection via **ACARec**.
+Supports track, album, and artist similarity, multi-seed playlists with positive/negative weights, natural-language **vibe / mood search**, calibrated artist + vibe steering, diversity (MMR) & novelty controls, **catalog search/autocomplete**, **candidate-list reranking**, **stateless multi-interest taste profiles**, and cold-start track projection via **ACARec**.
 
 - **Zero Python at runtime** — single native Rust binary + `mmap`-backed bundle.
 - **Stateless & read-only** — zero user accounts, zero PII, zero mutable database state.
@@ -17,7 +17,9 @@ Supports track, album, and artist similarity, multi-seed playlists with positive
   1. **Candidate generation**: 1-bit Randomized Hadamard Transform (`B1 + RHT`) HNSW graphs (`usearch`, memory-mapped) for fast Hamming candidate retrieval.
   2. **Exact reranking**: memory-mapped per-row `int8` (`v8.2-full`) or `NF4 + RHT` 4-bit NormalFloat (`v8.2-lite`) embeddings with single-pass zero-FWHT dot products.
 - **Natural-language Vibe search**: quantized `intfloat/multilingual-e5-small` (`vibe_encoder_int8.onnx`) + projection head (`vibe_head.onnx`) running in-process via ONNX Runtime (`ort`), with an in-memory LRU cache and pooled worker sessions.
-- **Cold-start track projection (ACARec)**: `acarec_audio.onnx` projects unseen tracks into the shared embedding space using structured audio features and/or known-artist context passed inline on `/v1/recommend/next`.
+- **Cold-start track projection (ACARec)**: `acarec_audio.onnx` projects unseen tracks into the shared embedding space using structured audio features and/or known-artist context passed inline on `/v1/recommend/*` and `/v1/rerank/*`.
+- **Stateless multi-interest personalization**: `POST /v1/profile/build` clusters a user's library items via multi-start weighted spherical k-means into a compact, client-held `TasteProfile` (1–16 L2-normalized centers + weights + auto-labeled top genres). Clients store the profile locally and attach it to `/v1/recommend/*` or `/v1/rerank/*` for seedless "For You" recommendations or adaptive seeded personalization — with zero server-side user state.
+- **In-memory catalog search**: Compact background-built search index (`GET /v1/search`) over artists, release groups, and recordings with exact/prefix/multi-token ranking.
 - **Hygiene & graph rules**: MusicBrainz artist relationship graph (self-aliases, side projects, former bands), live/remix/karaoke variant filtering, peer-scale calibration, and Maximal Marginal Relevance (MMR) diversity.
 
 ---
@@ -107,14 +109,19 @@ All routes and JSON fields use canonical **MusicBrainz terminology** (`recording
 | `GET /health` | Liveness check + bundle metadata & entity counts |
 | `GET /ready` | Readiness check (`200 OK`) |
 | `GET /v1/genres` | List all supported genre tags |
+| `GET /v1/search?q=...&type=all\|artist\|release_group\|recording&limit=10` | Fast catalog search / autocomplete across artists, release groups, and recordings |
 | `POST /v1/resolve` | Batch-resolve up to 200 names, MBIDs, ISRCs, or UPCs (`{"queries":[{"type":"recording"\|"release_group"\|"artist"\|"genre","value":"..."}]}`) |
+| `POST /v1/profile/build` | Cluster up to 5,000 library items (`release_groups`, `recordings`, `artists`) into a stateless client-held multi-interest `TasteProfile` |
 | `GET /v1/similar/recordings?id=...&limit=20` | Recordings similar to a seed recording (MBID or ISRC) |
 | `GET /v1/similar/release-groups?id=...&limit=20` | Release groups similar to a seed release group (MBID or UPC) |
 | `GET /v1/similar/artists?id=...&limit=20` | Artists similar to a seed artist (MBID or name) |
-| `POST /v1/recommend/recordings` | Multi-seed recording recommendations (`recordings`, `release_groups`, `artists`, `genres`, `moods`, inline `cold_recordings`, negative weights, `diversity`, `novelty`) |
-| `POST /v1/recommend/release-groups` | Multi-seed release-group recommendations |
-| `POST /v1/recommend/artists` | Multi-seed artist recommendations |
+| `POST /v1/recommend/recordings` | Multi-seed and/or `profile`-based recording recommendations (`recordings`, `release_groups`, `artists`, `genres`, `moods`, inline `cold_recordings`, `profile`, `personalization`, negative weights, `diversity`, `novelty`, `audio_filters`) |
+| `POST /v1/recommend/release-groups` | Multi-seed and/or `profile`-based release-group recommendations |
+| `POST /v1/recommend/artists` | Multi-seed and/or `profile`-based artist recommendations |
 | `POST /v1/recommend/next` | Next-recording continuation from `recent_recordings` + `skipped_recordings` |
+| `POST /v1/rerank/recordings` | Rerank up to 2,000 caller-supplied recording candidates (MBIDs or ISRCs) against seeds and/or a `TasteProfile` |
+| `POST /v1/rerank/release-groups` | Rerank up to 2,000 caller-supplied release-group candidates (MBIDs or UPCs) against seeds and/or a `TasteProfile` |
+| `POST /v1/rerank/artists` | Rerank up to 2,000 caller-supplied artist candidates (MBIDs or names) against seeds and/or a `TasteProfile` |
 
 ### Examples
 
@@ -150,6 +157,38 @@ curl -X POST http://localhost:8080/v1/resolve \
       {"type": "release_group", "value": "634904078164"}
     ]
   }'
+
+# Catalog search / autocomplete
+curl "http://localhost:8080/v1/search?q=my+bloody&type=all&limit=5"
+
+# Rerank a caller-supplied candidate list against a vibe prompt
+curl -X POST http://localhost:8080/v1/rerank/artists \
+  -H 'content-type: application/json' \
+  -d '{
+    "candidates": ["Fishmans", "Ryo Fukui", "My Bloody Valentine", "Khruangbin"],
+    "moods": [{"value": "dreamy shoegaze wall of sound", "weight": 1.0}]
+  }'
+
+# 1) Build a stateless client-held multi-interest TasteProfile from a user's library
+PROFILE=$(curl -s -X POST http://localhost:8080/v1/profile/build \
+  -H 'content-type: application/json' \
+  -d '{
+    "artists": [
+      {"value": "Fishmans", "weight": 1.0},
+      {"value": "Ryo Fukui", "weight": 1.0},
+      {"value": "My Bloody Valentine", "weight": 1.0}
+    ]
+  }' | jq '.profile')
+
+# 2a) Seedless "For You" album recommendations using only the TasteProfile
+curl -X POST http://localhost:8080/v1/recommend/release-groups \
+  -H 'content-type: application/json' \
+  -d "{\"profile\": $PROFILE, \"limit\": 10}"
+
+# 2b) Seeded recommendations gently personalized by the TasteProfile (personalization in 0.0..=0.6, default 0.25)
+curl -X POST http://localhost:8080/v1/recommend/release-groups \
+  -H 'content-type: application/json' \
+  -d "{\"genres\": [{\"value\": \"electronic\", \"weight\": 1.0}], \"profile\": $PROFILE, \"personalization\": 0.25, \"limit\": 10}"
 ```
 
 ---
@@ -158,17 +197,28 @@ curl -X POST http://localhost:8080/v1/resolve \
 
 The workspace is split into two crates:
 
-- `crates/tacet-rec` — embeddable library (`RecommenderEngine::load(path)`)
+- `crates/tacet-rec` — embeddable library (`RecommenderEngine::load` / `load_with_options`)
 - `crates/tacet-rec-server` — stateless Axum HTTP server wrapping `tacet-rec`
 
-### Running tests
+### Key Library APIs (`tacet-rec`)
+
+- **Loading & memory control**: `RecommenderEngine::load(path)` (full server defaults) or `RecommenderEngine::load_with_options(path, &LoadOptions)` (granular opt-in for ANN indexes, search index, metadata, and `OnnxLifecycle::Eager` / `IdleEvict(Duration)` / `OnDemand` / `Disabled`). Use `set_shared_ort_env` / `shared_ort_env` when sharing an ONNX Runtime environment across crates.
+- **Recommendations & similarity**: `similar_{recordings,release_groups,artists}`, `recommend_{recordings,release_groups,artists}`, `recommend_next`.
+- **Candidate reranking & embedded row scoring**: `rerank_{recordings,release_groups,artists}` for MBID/ISRC/UPC/name lists, or `resolve_query` + `score_table_rows` for zero-copy scoring by internal row index.
+- **Stateless multi-interest profiles**: `build_profile(items, &BuildProfileOptions)` → `TasteProfile` (attach via `opts.profile` + `opts.personalization`).
+- **Search & resolution**: `search(query, entity_type, limit)` and `resolve_batch(queries)`.
+
+### Running tests & generating docs
 
 ```bash
-# Unit tests (no bundle required)
+# Unit & HTTP integration tests (no bundle required)
 cargo test --release
 
 # Full golden parity suite against v8.2-lite
 TACET_V8_2_LITE_DIR=./bundles/v8.2-lite cargo test --release
+
+# Generate Rustdoc API documentation (strict zero-warning check)
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --open
 ```
 
 ---

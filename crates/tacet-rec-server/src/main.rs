@@ -36,7 +36,7 @@ struct Args {
     #[arg(long, env = "TACET_REC_BIND", default_value = "0.0.0.0:8080")]
     bind: SocketAddr,
 
-    /// Optional API key (checked via X-API-Key or Authorization: Bearer <key>)
+    /// Optional API key (checked via `X-API-Key` or `Authorization: Bearer <key>`)
     #[arg(long, env = "TACET_REC_API_KEY")]
     api_key: Option<String>,
 
