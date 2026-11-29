@@ -645,6 +645,27 @@ impl RecommenderEngine {
         })
     }
 
+    /// Resolve a stateless [`TasteProfile`] (and optional negative seeds) into a reusable
+    /// seedless `ResolvedQuery` for low-level row scoring via [`Self::score_table_rows`].
+    pub fn resolve_profile_query(
+        &self,
+        profile: &TasteProfile,
+        neg_seeds: &[SeedSpec],
+    ) -> Result<Option<ResolvedQuery>> {
+        let (q_opt, pos, neg, resolved_seeds, unresolved_seeds, _, _) =
+            self.resolve_seeds_or_profile(neg_seeds, &[], Some(profile))?;
+        let Some(query_vector) = q_opt else {
+            return Ok(None);
+        };
+        Ok(Some(ResolvedQuery {
+            query_vector,
+            resolved_seeds,
+            unresolved_seeds,
+            pos,
+            neg,
+        }))
+    }
+
     /// Score arbitrary pre-resolved row indices in a single embedding table against a `ResolvedQuery`,
     /// returning exact scores along with the query-specific mean and standard deviation over a fixed
     /// 512-row background sample of the same table (for cross-table z-score calibration).
@@ -3017,6 +3038,39 @@ impl RecommenderEngine {
             };
         }
 
+        let is_seedless_profile =
+            !pos.is_empty() && pos.iter().all(|p| p.seed_type == SeedType::ProfileCenter);
+        if is_seedless_profile {
+            let (bg_mean, bg_std) = if !bg_idxs.is_empty() {
+                let bg_scores = self.score_profile_and_neg(
+                    table,
+                    bg_idxs,
+                    bg_idxs,
+                    pos,
+                    neg,
+                    opts.neg_beta,
+                    opts.neg_tau,
+                );
+                mean_std(&bg_scores)
+            } else {
+                (0.0, 1.0)
+            };
+            let scores = self.score_profile_and_neg(
+                table,
+                bg_idxs,
+                cand_idxs,
+                pos,
+                neg,
+                opts.neg_beta,
+                opts.neg_tau,
+            );
+            return TableRowScores {
+                scores,
+                bg_mean,
+                bg_std,
+            };
+        }
+
         let ent_pos: Vec<&ResolvedSeed> = pos.iter().filter(|r| r.basis != "mood").collect();
         let mood_pos: Vec<&ResolvedSeed> = pos.iter().filter(|r| r.basis == "mood").collect();
         let has_both = !ent_pos.is_empty() && !mood_pos.is_empty();
@@ -3168,15 +3222,45 @@ impl RecommenderEngine {
             out
         };
 
+        let profile_boost = if opts.personalization.clamp(0.0, 0.6) > 1e-5 {
+            self.validate_profile(opts.profile.as_ref())
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
         let (bg_mean, bg_std) = if !bg_dots.is_empty() {
-            let bg_scores = combine_dots(&bg_dots);
+            let mut bg_scores = combine_dots(&bg_dots);
+            if let Some((ref p_vecs, ref p_ws)) = profile_boost {
+                Self::apply_profile_boost(
+                    &mut bg_scores,
+                    table,
+                    bg_idxs,
+                    bg_idxs,
+                    p_vecs,
+                    p_ws,
+                    opts.personalization,
+                );
+            }
             mean_std(&bg_scores)
         } else {
             (0.0, 1.0)
         };
 
         let cand_dots = table.dot_subset_multi(cand_idxs, &all_q);
-        let scores = combine_dots(&cand_dots);
+        let mut scores = combine_dots(&cand_dots);
+        if let Some((ref p_vecs, ref p_ws)) = profile_boost {
+            Self::apply_profile_boost(
+                &mut scores,
+                table,
+                bg_idxs,
+                cand_idxs,
+                p_vecs,
+                p_ws,
+                opts.personalization,
+            );
+        }
 
         TableRowScores {
             scores,
@@ -3193,7 +3277,7 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankRecordingsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile, is_seedless_profile) =
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, _boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let basis = if is_seedless_profile {
             "profile".to_string()
@@ -3247,18 +3331,8 @@ impl RecommenderEngine {
             });
         }
 
-        let mut raw_scores = if is_seedless_profile {
-            self.score_profile_and_neg(
-                &self.track_emb,
-                &self.bg_track_idxs,
-                &cand_idxs,
-                &pos,
-                &neg,
-                opts.neg_beta,
-                opts.neg_tau,
-            )
-        } else {
-            self.score_rows_with_bg(
+        let mut raw_scores = self
+            .score_rows_with_bg(
                 &self.track_emb,
                 &self.bg_track_idxs,
                 &cand_idxs,
@@ -3267,19 +3341,7 @@ impl RecommenderEngine {
                 &neg,
                 opts,
             )
-            .scores
-        };
-        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
-            Self::apply_profile_boost(
-                &mut raw_scores,
-                &self.track_emb,
-                &self.bg_track_idxs,
-                &cand_idxs,
-                p_vecs,
-                p_ws,
-                opts.personalization,
-            );
-        }
+            .scores;
 
         let needs_meta_upfront =
             opts.audio_filters.is_some() || opts.novelty.abs() > 1e-6 || opts.max_per_artist > 0;
@@ -3419,7 +3481,7 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankReleaseGroupsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile, is_seedless_profile) =
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, _boost_profile, _is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
@@ -3462,18 +3524,8 @@ impl RecommenderEngine {
             });
         }
 
-        let mut scores = if is_seedless_profile {
-            self.score_profile_and_neg(
-                &self.album_emb,
-                &self.bg_album_idxs,
-                &cand_idxs,
-                &pos,
-                &neg,
-                opts.neg_beta,
-                opts.neg_tau,
-            )
-        } else {
-            self.score_rows_with_bg(
+        let scores = self
+            .score_rows_with_bg(
                 &self.album_emb,
                 &self.bg_album_idxs,
                 &cand_idxs,
@@ -3482,19 +3534,7 @@ impl RecommenderEngine {
                 &neg,
                 opts,
             )
-            .scores
-        };
-        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
-            Self::apply_profile_boost(
-                &mut scores,
-                &self.album_emb,
-                &self.bg_album_idxs,
-                &cand_idxs,
-                p_vecs,
-                p_ws,
-                opts.personalization,
-            );
-        }
+            .scores;
 
         let needs_meta_upfront = opts.max_per_artist > 0;
         let mut kept: Vec<(usize, String, f32, Option<Arc<crate::sqlite::AlbumMeta>>)> = (0
@@ -3622,7 +3662,7 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankArtistsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, boost_profile, is_seedless_profile) =
+        let (q_opt, pos, neg, resolved_info, unresolved_seeds, _boost_profile, _is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
@@ -3665,18 +3705,8 @@ impl RecommenderEngine {
             });
         }
 
-        let mut scores = if is_seedless_profile {
-            self.score_profile_and_neg(
-                &self.artist_emb,
-                &self.bg_artist_idxs,
-                &cand_idxs,
-                &pos,
-                &neg,
-                opts.neg_beta,
-                opts.neg_tau,
-            )
-        } else {
-            self.score_rows_with_bg(
+        let scores = self
+            .score_rows_with_bg(
                 &self.artist_emb,
                 &self.bg_artist_idxs,
                 &cand_idxs,
@@ -3685,19 +3715,7 @@ impl RecommenderEngine {
                 &neg,
                 opts,
             )
-            .scores
-        };
-        if let Some((ref p_vecs, ref p_ws)) = boost_profile {
-            Self::apply_profile_boost(
-                &mut scores,
-                &self.artist_emb,
-                &self.bg_artist_idxs,
-                &cand_idxs,
-                p_vecs,
-                p_ws,
-                opts.personalization,
-            );
-        }
+            .scores;
 
         let mut kept: Vec<(usize, String, f32)> = (0..cand_idxs.len())
             .map(|i| (cand_idxs[i], cand_ids[i].clone(), scores[i]))
