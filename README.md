@@ -108,6 +108,7 @@ All routes and JSON fields use canonical **MusicBrainz terminology** (`recording
 |---|---|
 | `GET /health` | Liveness check + bundle metadata & entity counts |
 | `GET /ready` | Readiness check (`200 OK`) |
+| `GET /v1/openapi.yaml` | OpenAPI 3.1 specification (YAML, unauthenticated) |
 | `GET /v1/genres` | List all supported genre tags |
 | `GET /v1/search?q=...&type=all\|artist\|release_group\|recording&limit=10` | Fast catalog search / autocomplete across artists, release groups, and recordings |
 | `POST /v1/resolve` | Batch-resolve up to 200 names, MBIDs, ISRCs, or UPCs (`{"queries":[{"type":"recording"\|"release_group"\|"artist"\|"genre","value":"..."}]}`) |

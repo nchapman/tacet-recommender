@@ -139,13 +139,23 @@ impl From<RecError> for ApiError {
     }
 }
 
+const OPENAPI_YAML: &str = include_str!("../../../openapi.yaml");
+
+async fn openapi_yaml() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
+        OPENAPI_YAML,
+    )
+        .into_response()
+}
+
 async fn timing_and_auth_mw(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
     let path = req.uri().path();
-    let is_api = path.starts_with("/v1/");
+    let is_api = path.starts_with("/v1/") && path != "/v1/openapi.yaml";
     if is_api && let Some(ref expected) = state.api_key {
         let provided = req
             .headers()
@@ -969,6 +979,7 @@ fn build_router(state: AppState, enable_ui: bool) -> Router {
     let router = Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
+        .route("/v1/openapi.yaml", get(openapi_yaml))
         .route("/v1/genres", get(list_genres))
         .route("/v1/search", get(search_catalog))
         .route("/v1/resolve", post(resolve))
@@ -1516,6 +1527,28 @@ mod tests {
         assert_eq!(st, StatusCode::NOT_FOUND);
 
         // /v1/* enforces API key (missing or wrong -> 401; X-API-Key or Bearer -> 200)
+        // GET /v1/openapi.yaml is public (unauthenticated even when api_key is set)
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/openapi.yaml")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/yaml"));
+        let yaml_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let yaml_str = std::str::from_utf8(&yaml_bytes).unwrap();
+        assert!(yaml_str.contains("openapi: 3.1.0"));
+        assert!(yaml_str.contains("/v1/profile/build"));
+
         let (st, _, _) = send_json(&app, Method::GET, "/v1/genres", None, None).await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         let (st, _, _) = send_json(&app, Method::GET, "/v1/genres", None, Some("wrong")).await;

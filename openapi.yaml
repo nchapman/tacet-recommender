@@ -1,0 +1,1085 @@
+openapi: 3.1.0
+info:
+  title: Tacet Recommender API
+  version: 1.0.0
+  description: |
+    Stateless, pure-Rust, MusicBrainz-native music recommendation, catalog search,
+    candidate reranking, and multi-interest taste-profile API.
+
+    All routes and JSON payloads use canonical MusicBrainz terminology (`recording`,
+    `release_group`, `artist`, `work`) in `snake_case`, alongside universal catalog
+    identifiers (`isrc` on recordings, `upc` on release groups).
+
+    Every response includes a `Server-Timing: total;dur=...` header.
+    Zero user accounts, zero PII, and zero server-side user state.
+  license:
+    name: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+  - url: https://tacet-recommender.68a117ca.tryvamos.dev
+    description: Hosted demo instance
+
+security:
+  - ApiKeyHeader: []
+  - BearerAuth: []
+  - {}
+
+tags:
+  - name: System
+    description: Liveness, readiness, and OpenAPI schema
+  - name: Catalog
+    description: Genre listing, catalog search/autocomplete, and batch ID resolution
+  - name: Profile
+    description: Stateless client-held multi-interest TasteProfile construction
+  - name: Similarity
+    description: Single-seed item-to-item similarity
+  - name: Recommendations
+    description: Multi-seed, vibe/mood, cold-start, and TasteProfile recommendations
+  - name: Reranking
+    description: Caller-supplied candidate-list reranking (up to 2,000 candidates)
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness check and bundle statistics
+      security: []
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /ready:
+    get:
+      tags: [System]
+      summary: Readiness check
+      security: []
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ready:
+                    type: boolean
+                required: [ready]
+
+  /v1/openapi.yaml:
+    get:
+      tags: [System]
+      summary: OpenAPI 3.1 specification (YAML)
+      security: []
+      responses:
+        '200':
+          description: OpenAPI specification document
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /v1/genres:
+    get:
+      tags: [Catalog]
+      summary: List supported genre tags
+      responses:
+        '200':
+          description: Genre tags sorted by recording count descending
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  genres:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/GenreCount'
+                required: [genres]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/search:
+    get:
+      tags: [Catalog]
+      summary: Search / autocomplete artists, release groups, and recordings
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search query string
+          schema:
+            type: string
+        - name: type
+          in: query
+          description: Entity type filter
+          schema:
+            type: string
+            enum: [all, artist, release_group, recording]
+            default: all
+        - name: limit
+          in: query
+          description: Maximum results to return (1–50)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: Ranked search matches
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/resolve:
+    post:
+      tags: [Catalog]
+      summary: Batch-resolve names, MBIDs, ISRCs, UPCs, or genres (up to 200)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                queries:
+                  type: array
+                  maxItems: 200
+                  items:
+                    $ref: '#/components/schemas/ResolveQuery'
+              required: [queries]
+      responses:
+        '200':
+          description: Resolution results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResolveResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/profile/build:
+    post:
+      tags: [Profile]
+      summary: Build a stateless multi-interest TasteProfile from a user's library
+      description: |
+        Clusters up to 5,000 library items (`release_groups`, `recordings`, `artists`)
+        via deterministic multi-start weighted spherical k-means into 1–16 L2-normalized
+        taste centers with weights and auto-labeled top genres. Store the returned
+        `profile` client-side and attach it to `/v1/recommend/*` or `/v1/rerank/*`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BuildProfileRequest'
+      responses:
+        '200':
+          description: Built TasteProfile and resolution summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BuildProfileResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/similar/recordings:
+    get:
+      tags: [Similarity]
+      summary: Find recordings similar to a seed recording
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: Recording MBID or ISRC
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: max_per_artist
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 50
+            default: 2
+        - name: artist_spacing
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 20
+            default: 2
+        - name: max_per_release_group
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 50
+            default: 2
+        - name: novelty
+          in: query
+          schema:
+            type: number
+            minimum: -1.0
+            maximum: 2.0
+            default: 0.0
+        - name: diversity
+          in: query
+          schema:
+            type: number
+            minimum: 0.0
+            maximum: 1.0
+            default: 0.0
+      responses:
+        '200':
+          description: Similar recordings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingRecommendationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/similar/release-groups:
+    get:
+      tags: [Similarity]
+      summary: Find release groups (albums) similar to a seed release group
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: Release-group MBID or UPC
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: peer_scale
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: include_seed_artist
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - name: diversity
+          in: query
+          schema:
+            type: number
+            minimum: 0.0
+            maximum: 1.0
+            default: 0.35
+      responses:
+        '200':
+          description: Similar release groups
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleaseGroupRecommendationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/similar/artists:
+    get:
+      tags: [Similarity]
+      summary: Find artists similar to a seed artist
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: Artist MBID or artist name
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: peer_scale
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: diversity
+          in: query
+          schema:
+            type: number
+            minimum: 0.0
+            maximum: 1.0
+            default: 0.35
+      responses:
+        '200':
+          description: Similar artists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtistRecommendationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/recommend/recordings:
+    post:
+      tags: [Recommendations]
+      summary: Recommend recordings from multi-entity seeds, moods, cold recordings, and/or TasteProfile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecommendRecordingsRequest'
+      responses:
+        '200':
+          description: Recording recommendations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingRecommendationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/recommend/release-groups:
+    post:
+      tags: [Recommendations]
+      summary: Recommend release groups (albums) from seeds and/or TasteProfile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecommendReleaseGroupsRequest'
+      responses:
+        '200':
+          description: Release-group recommendations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleaseGroupRecommendationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/recommend/artists:
+    post:
+      tags: [Recommendations]
+      summary: Recommend artists from seeds and/or TasteProfile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecommendArtistsRequest'
+      responses:
+        '200':
+          description: Artist recommendations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtistRecommendationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/recommend/next:
+    post:
+      tags: [Recommendations]
+      summary: Recommend next recordings from recent and skipped listens
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecommendNextRequest'
+      responses:
+        '200':
+          description: Next-recording recommendations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingRecommendationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/rerank/recordings:
+    post:
+      tags: [Reranking]
+      summary: Rerank up to 2,000 caller-supplied recording candidates
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RerankRequest'
+      responses:
+        '200':
+          description: Reranked recordings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RerankRecordingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/rerank/release-groups:
+    post:
+      tags: [Reranking]
+      summary: Rerank up to 2,000 caller-supplied release-group candidates
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RerankRequest'
+      responses:
+        '200':
+          description: Reranked release groups
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RerankReleaseGroupsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/rerank/artists:
+    post:
+      tags: [Reranking]
+      summary: Rerank up to 2,000 caller-supplied artist candidates
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RerankRequest'
+      responses:
+        '200':
+          description: Reranked artists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RerankArtistsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+
+  responses:
+    BadRequest:
+      description: Invalid request parameters
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing or invalid API key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+          required: [code, message]
+      required: [error]
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ok
+        model_version:
+          type: string
+        storage_format:
+          type: string
+        dim:
+          type: integer
+        recordings:
+          type: integer
+        release_groups:
+          type: integer
+        studio_release_groups:
+          type: integer
+        artists:
+          type: integer
+        genres:
+          type: integer
+        vibe_loaded:
+          type: boolean
+        acarec_loaded:
+          type: boolean
+      required: [status, model_version, dim, recordings, release_groups, artists, genres]
+
+    WeightedSeed:
+      type: object
+      properties:
+        value:
+          type: string
+          description: MBID, ISRC, UPC, artist name, genre tag, or natural-language mood prompt
+        weight:
+          type: number
+          minimum: -10.0
+          maximum: 10.0
+          default: 1.0
+      required: [value]
+
+    ColdRecordingSeed:
+      type: object
+      properties:
+        artist_mbids:
+          type: array
+          items:
+            type: string
+        artist_names:
+          type: array
+          items:
+            type: string
+        genres:
+          type: array
+          items:
+            type: string
+        release_year:
+          type: [integer, 'null']
+        duration_ms:
+          type: [integer, 'null']
+        explicit:
+          type: [boolean, 'null']
+        tempo:
+          type: [number, 'null']
+        energy:
+          type: [number, 'null']
+        danceability:
+          type: [number, 'null']
+        valence:
+          type: [number, 'null']
+        acousticness:
+          type: [number, 'null']
+        instrumentalness:
+          type: [number, 'null']
+        speechiness:
+          type: [number, 'null']
+        liveness:
+          type: [number, 'null']
+        loudness:
+          type: [number, 'null']
+        weight:
+          type: number
+          default: 1.0
+
+    AudioFilters:
+      type: object
+      properties:
+        tempo_min: { type: [number, 'null'] }
+        tempo_max: { type: [number, 'null'] }
+        energy_min: { type: [number, 'null'] }
+        energy_max: { type: [number, 'null'] }
+        danceability_min: { type: [number, 'null'] }
+        danceability_max: { type: [number, 'null'] }
+        valence_min: { type: [number, 'null'] }
+        valence_max: { type: [number, 'null'] }
+        acousticness_min: { type: [number, 'null'] }
+        acousticness_max: { type: [number, 'null'] }
+        instrumentalness_min: { type: [number, 'null'] }
+        instrumentalness_max: { type: [number, 'null'] }
+        loudness_min: { type: [number, 'null'] }
+        loudness_max: { type: [number, 'null'] }
+        speechiness_min: { type: [number, 'null'] }
+        speechiness_max: { type: [number, 'null'] }
+        liveness_min: { type: [number, 'null'] }
+        liveness_max: { type: [number, 'null'] }
+        require_features:
+          type: boolean
+          default: false
+
+    ProfileCenter:
+      type: object
+      properties:
+        weight:
+          type: number
+          description: Normalized share of user library mass in this taste cluster
+        vector:
+          type: array
+          items:
+            type: number
+          description: L2-normalized embedding vector of length `dim`
+        top_genres:
+          type: array
+          items:
+            type: string
+          description: Auto-labeled top-3 nearest genres for UI display
+        item_count:
+          type: integer
+          description: Number of resolved library items assigned to this cluster
+      required: [weight, vector]
+
+    TasteProfile:
+      type: object
+      properties:
+        model_version:
+          type: string
+          description: Model version the profile was built against (must match server)
+        dim:
+          type: integer
+          description: Embedding dimensionality (must match server)
+        centers:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ProfileCenter'
+        item_count:
+          type: integer
+      required: [model_version, dim, centers]
+
+    BuildProfileRequest:
+      type: object
+      properties:
+        release_groups:
+          type: array
+          items:
+            $ref: '#/components/schemas/WeightedSeed'
+          description: Library release groups (MBIDs or UPCs; weights in [0, 10])
+        recordings:
+          type: array
+          items:
+            $ref: '#/components/schemas/WeightedSeed'
+          description: Loved or top recordings (MBIDs or ISRCs; weights in [0, 10])
+        artists:
+          type: array
+          items:
+            $ref: '#/components/schemas/WeightedSeed'
+          description: Followed artists (MBIDs or names; weights in [0, 10])
+        k:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 16
+          description: Optional explicit cluster count; omit for auto-K
+        max_clusters:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 8
+
+    BuildProfileResponse:
+      type: object
+      properties:
+        profile:
+          $ref: '#/components/schemas/TasteProfile'
+        resolved_count:
+          type: integer
+        unresolved_count:
+          type: integer
+        unresolved_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UnresolvedSeed'
+      required: [profile, resolved_count, unresolved_count, unresolved_items]
+
+    GenreCount:
+      type: object
+      properties:
+        genre: { type: string }
+        recording_count: { type: integer }
+      required: [genre, recording_count]
+
+    SearchItem:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [artist, release_group, recording]
+        id: { type: string }
+        title: { type: string }
+        subtitle: { type: [string, 'null'] }
+        release_year: { type: [integer, 'null'] }
+        isrc: { type: [string, 'null'] }
+        upc: { type: [string, 'null'] }
+        score: { type: number }
+      required: [type, id, title, score]
+
+    SearchResponse:
+      type: object
+      properties:
+        query: { type: string }
+        type: { type: string }
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchItem'
+      required: [query, type, results]
+
+    ResolveQuery:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [recording, release_group, artist, genre]
+        value:
+          type: string
+      required: [type, value]
+
+    ResolveResultItem:
+      type: object
+      properties:
+        type: { type: string }
+        input: { type: string }
+        resolved: { type: boolean }
+        canonical_id: { type: [string, 'null'] }
+        title: { type: [string, 'null'] }
+        artist_name: { type: [string, 'null'] }
+        isrc: { type: [string, 'null'] }
+        upc: { type: [string, 'null'] }
+      required: [type, input, resolved]
+
+    ResolveResponse:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResolveResultItem'
+      required: [results]
+
+    ResolvedSeedInfo:
+      type: object
+      properties:
+        type: { type: string }
+        input: { type: string }
+        weight: { type: number }
+        basis: { type: string }
+        resolved_id: { type: [string, 'null'] }
+      required: [type, input, weight, basis]
+
+    UnresolvedSeed:
+      type: object
+      properties:
+        type: { type: string }
+        value: { type: string }
+      required: [type, value]
+
+    ArtistRef:
+      type: object
+      properties:
+        artist_mbid: { type: string }
+        name: { type: string }
+      required: [artist_mbid, name]
+
+    RecordingItem:
+      type: object
+      properties:
+        recording_mbid: { type: string }
+        work_mbid: { type: [string, 'null'] }
+        isrc: { type: [string, 'null'] }
+        title: { type: string }
+        artists:
+          type: array
+          items:
+            $ref: '#/components/schemas/ArtistRef'
+        release_group_mbid: { type: [string, 'null'] }
+        release_group_title: { type: [string, 'null'] }
+        release_year: { type: [integer, 'null'] }
+        duration_ms: { type: [integer, 'null'] }
+        score: { type: number }
+        popularity: { type: [integer, 'null'] }
+        acclaim: { type: [number, 'null'] }
+      required: [recording_mbid, title, artists, score]
+
+    ReleaseGroupItem:
+      type: object
+      properties:
+        release_group_mbid: { type: string }
+        upc: { type: [string, 'null'] }
+        title: { type: string }
+        artists:
+          type: array
+          items:
+            $ref: '#/components/schemas/ArtistRef'
+        primary_type: { type: [string, 'null'] }
+        release_year: { type: [integer, 'null'] }
+        track_count: { type: [integer, 'null'] }
+        score: { type: number }
+        popularity: { type: [integer, 'null'] }
+        acclaim: { type: [number, 'null'] }
+      required: [release_group_mbid, title, artists, score]
+
+    ArtistItem:
+      type: object
+      properties:
+        artist_mbid: { type: string }
+        name: { type: string }
+        genres:
+          type: array
+          items:
+            type: string
+        score: { type: number }
+        followers: { type: [integer, 'null'] }
+        popularity: { type: [integer, 'null'] }
+        acclaim: { type: [number, 'null'] }
+      required: [artist_mbid, name, genres, score]
+
+    RecommendRecordingsRequest:
+      type: object
+      properties:
+        recordings: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        artists: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        release_groups: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        genres: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        moods: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        cold_recordings: { type: array, items: { $ref: '#/components/schemas/ColdRecordingSeed' } }
+        limit: { type: integer, minimum: 1, maximum: 200, default: 20 }
+        max_per_artist: { type: integer, minimum: 0, maximum: 50, default: 2 }
+        artist_spacing: { type: integer, minimum: 0, maximum: 20, default: 2 }
+        max_per_release_group: { type: integer, minimum: 0, maximum: 50, default: 2 }
+        novelty: { type: number, minimum: -1.0, maximum: 2.0, default: 0.0 }
+        diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.0 }
+        exclude_recording_mbids: { type: array, items: { type: string } }
+        audio_filters: { $ref: '#/components/schemas/AudioFilters' }
+        profile: { $ref: '#/components/schemas/TasteProfile' }
+        personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
+
+    RecommendReleaseGroupsRequest:
+      type: object
+      properties:
+        recordings: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        artists: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        release_groups: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        genres: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        moods: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        cold_recordings: { type: array, items: { $ref: '#/components/schemas/ColdRecordingSeed' } }
+        limit: { type: integer, minimum: 1, maximum: 200, default: 20 }
+        primary_types:
+          type: [array, 'null']
+          items: { type: string }
+          default: [album]
+        min_tracks: { type: integer, minimum: 0, maximum: 200, default: 6 }
+        release_year_min: { type: [integer, 'null'] }
+        release_year_max: { type: [integer, 'null'] }
+        max_per_artist: { type: integer, minimum: 0, maximum: 50, default: 1 }
+        exclude_release_group_mbids: { type: array, items: { type: string } }
+        deduplicate_editions: { type: boolean, default: true }
+        peer_scale: { type: boolean, default: true }
+        exclude_seed_artists: { type: boolean, default: false }
+        diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.35 }
+        profile: { $ref: '#/components/schemas/TasteProfile' }
+        personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
+
+    RecommendArtistsRequest:
+      type: object
+      properties:
+        recordings: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        artists: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        release_groups: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        genres: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        moods: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        cold_recordings: { type: array, items: { $ref: '#/components/schemas/ColdRecordingSeed' } }
+        limit: { type: integer, minimum: 1, maximum: 200, default: 20 }
+        exclude_artist_mbids: { type: array, items: { type: string } }
+        min_followers: { type: integer, minimum: 0, default: 0 }
+        peer_scale: { type: boolean, default: true }
+        diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.35 }
+        profile: { $ref: '#/components/schemas/TasteProfile' }
+        personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
+
+    RecommendNextRequest:
+      type: object
+      properties:
+        recent_recordings:
+          type: array
+          items: { type: string }
+          description: Recently played recording MBIDs/ISRCs (ordered oldest to most recent)
+        skipped_recordings:
+          type: array
+          items: { type: string }
+        exclude_recording_mbids:
+          type: array
+          items: { type: string }
+        limit: { type: integer, minimum: 1, maximum: 100, default: 10 }
+        max_per_artist: { type: integer, minimum: 0, maximum: 50, default: 2 }
+        artist_spacing: { type: integer, minimum: 0, maximum: 20, default: 2 }
+        novelty: { type: number, minimum: -1.0, maximum: 2.0, default: 0.0 }
+        diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.0 }
+      required: [recent_recordings]
+
+    RerankRequest:
+      type: object
+      properties:
+        candidates:
+          type: array
+          maxItems: 2000
+          items: { type: string }
+          description: Candidate MBIDs, ISRCs, UPCs, or artist names to score and rank
+        recordings: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        release_groups: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        artists: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        genres: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        moods: { type: array, items: { $ref: '#/components/schemas/WeightedSeed' } }
+        cold_recordings: { type: array, items: { $ref: '#/components/schemas/ColdRecordingSeed' } }
+        limit: { type: [integer, 'null'], minimum: 1, maximum: 2000 }
+        diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.0 }
+        novelty: { type: number, minimum: -1.0, maximum: 2.0, default: 0.0 }
+        max_per_artist: { type: integer, minimum: 0, maximum: 100, default: 0 }
+        audio_filters: { $ref: '#/components/schemas/AudioFilters' }
+        profile: { $ref: '#/components/schemas/TasteProfile' }
+        personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
+      required: [candidates]
+
+    RecordingRecommendationResponse:
+      type: object
+      properties:
+        model_version: { type: string }
+        basis: { type: string }
+        resolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/ResolvedSeedInfo' }
+        unresolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/UnresolvedSeed' }
+        recordings:
+          type: array
+          items: { $ref: '#/components/schemas/RecordingItem' }
+      required: [model_version, basis, resolved_seeds, unresolved_seeds, recordings]
+
+    ReleaseGroupRecommendationResponse:
+      type: object
+      properties:
+        model_version: { type: string }
+        resolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/ResolvedSeedInfo' }
+        unresolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/UnresolvedSeed' }
+        release_groups:
+          type: array
+          items: { $ref: '#/components/schemas/ReleaseGroupItem' }
+      required: [model_version, resolved_seeds, unresolved_seeds, release_groups]
+
+    ArtistRecommendationResponse:
+      type: object
+      properties:
+        model_version: { type: string }
+        resolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/ResolvedSeedInfo' }
+        unresolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/UnresolvedSeed' }
+        artists:
+          type: array
+          items: { $ref: '#/components/schemas/ArtistItem' }
+      required: [model_version, resolved_seeds, unresolved_seeds, artists]
+
+    RerankRecordingsResponse:
+      type: object
+      properties:
+        model_version: { type: string }
+        basis: { type: string }
+        resolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/ResolvedSeedInfo' }
+        unresolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/UnresolvedSeed' }
+        unresolved_candidates:
+          type: array
+          items: { type: string }
+        recordings:
+          type: array
+          items: { $ref: '#/components/schemas/RecordingItem' }
+      required: [model_version, basis, resolved_seeds, unresolved_seeds, unresolved_candidates, recordings]
+
+    RerankReleaseGroupsResponse:
+      type: object
+      properties:
+        model_version: { type: string }
+        resolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/ResolvedSeedInfo' }
+        unresolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/UnresolvedSeed' }
+        unresolved_candidates:
+          type: array
+          items: { type: string }
+        release_groups:
+          type: array
+          items: { $ref: '#/components/schemas/ReleaseGroupItem' }
+      required: [model_version, resolved_seeds, unresolved_seeds, unresolved_candidates, release_groups]
+
+    RerankArtistsResponse:
+      type: object
+      properties:
+        model_version: { type: string }
+        resolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/ResolvedSeedInfo' }
+        unresolved_seeds:
+          type: array
+          items: { $ref: '#/components/schemas/UnresolvedSeed' }
+        unresolved_candidates:
+          type: array
+          items: { type: string }
+        artists:
+          type: array
+          items: { $ref: '#/components/schemas/ArtistItem' }
+      required: [model_version, resolved_seeds, unresolved_seeds, unresolved_candidates, artists]
