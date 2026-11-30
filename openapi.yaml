@@ -958,6 +958,9 @@ components:
         artist_spacing: { type: integer, minimum: 0, maximum: 20, default: 2 }
         novelty: { type: number, minimum: -1.0, maximum: 2.0, default: 0.0 }
         diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.0 }
+        audio_filters: { $ref: '#/components/schemas/AudioFilters' }
+        profile: { $ref: '#/components/schemas/TasteProfile' }
+        personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
       required: [recent_recordings]
 
     RerankRequest:

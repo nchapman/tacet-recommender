@@ -352,6 +352,12 @@ struct RecommendNextBody {
     novelty: f32,
     #[serde(default)]
     diversity: f32,
+    #[serde(default)]
+    audio_filters: Option<AudioFilters>,
+    #[serde(default)]
+    profile: Option<tacet_rec::TasteProfile>,
+    #[serde(default = "default_personalization")]
+    personalization: f32,
 }
 
 #[derive(Deserialize)]
@@ -787,6 +793,9 @@ async fn recommend_next(
         novelty: body.novelty.clamp(-1.0, 2.0),
         diversity: body.diversity.clamp(0.0, 1.0),
         exclude_recording_mbids: body.exclude_recording_mbids,
+        audio_filters: body.audio_filters,
+        profile: body.profile,
+        personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
     };
     let eng = state.engine.clone();
@@ -1866,6 +1875,24 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(fy_rr["artists"].as_array().unwrap().len(), 2);
+
+        // Personalized /v1/recommend/next with profile + audio_filters
+        let (st, _, next_prof) = send_json(
+            &app,
+            Method::POST,
+            "/v1/recommend/next",
+            Some(serde_json::json!({
+                "recent_recordings": [REC_1],
+                "profile": profile,
+                "personalization": 0.3,
+                "audio_filters": {"tempo_min": 60.0, "tempo_max": 200.0},
+                "limit": 5
+            })),
+            Some("secret-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(next_prof["recordings"].is_array());
 
         // Mismatched profile dim -> 400 BAD_REQUEST
         let (st, _, _) = send_json(
