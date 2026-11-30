@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY Cargo.toml ./
+COPY Cargo.toml openapi.yaml ./
 COPY crates ./crates
 COPY --from=web-builder /src/web/dist ./web/dist
 
