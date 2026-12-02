@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# Download a prebuilt Tacet Recommender v8.2 bundle from Hugging Face.
+# Download a prebuilt Tacet Recommender v8.3 bundle from Hugging Face.
 #
 # Usage:
 #   ./scripts/download-bundle.sh [mini|lite|full] [dest_dir]
 #
 # Environment variables:
-#   TACET_HF_REPO  Hugging Face repo id (default: nchapman/tacet-recommender-v8.2)
+#   TACET_HF_REPO  Hugging Face repo id (default: nchapman/tacet-recommender-v8.3)
 #   HF_TOKEN       Optional Hugging Face token (only needed for private/gated repos)
 set -euo pipefail
 
 VARIANT="${1:-lite}"
-REPO="${TACET_HF_REPO:-nchapman/tacet-recommender-v8.2}"
+REPO="${TACET_HF_REPO:-nchapman/tacet-recommender-v8.3}"
 
 case "$VARIANT" in
   mini)
-    SUBDIR="v8.2-mini"
-    DEFAULT_DEST="./bundles/v8.2-mini"
+    SUBDIR="v8.3-mini"
+    DEFAULT_DEST="./bundles/v8.3-mini"
     ;;
   lite)
-    SUBDIR="v8.2-lite"
-    DEFAULT_DEST="./bundles/v8.2-lite"
+    SUBDIR="v8.3-lite"
+    DEFAULT_DEST="./bundles/v8.3-lite"
     ;;
   full)
-    SUBDIR="v8.2-full"
-    DEFAULT_DEST="./bundles/v8.2-full"
+    SUBDIR="v8.3-full"
+    DEFAULT_DEST="./bundles/v8.3-full"
     ;;
   -h|--help)
     sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'

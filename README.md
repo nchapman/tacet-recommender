@@ -15,7 +15,7 @@ Supports track, album, and artist similarity, multi-seed playlists with positive
 - **Shared 512-d MusicBrainz embedding space**: tracks (recording MBIDs), albums (release-group MBIDs), artists (artist MBIDs), and genres live in a unified normalized vector space trained from large-scale playlist co-occurrence crawled across public music services combined with MusicBrainz catalog and artist-relationship metadata.
 - **Two-stage binary + quantized retrieval**:
   1. **Candidate generation**: 1-bit Randomized Hadamard Transform (`B1 + RHT`) HNSW graphs (`usearch`, memory-mapped) for fast Hamming candidate retrieval.
-  2. **Exact reranking**: memory-mapped per-row `int8` (`v8.2-full`) or `NF4 + RHT` 4-bit NormalFloat (`v8.2-lite`) embeddings with single-pass zero-FWHT dot products.
+  2. **Exact reranking**: memory-mapped per-row `int8` (`v8.3-full`) or `NF4 + RHT` 4-bit NormalFloat (`v8.3-lite`) embeddings with single-pass zero-FWHT dot products.
 - **Natural-language Vibe search**: quantized `intfloat/multilingual-e5-small` (`vibe_encoder_int8.onnx`) + projection head (`vibe_head.onnx`) running in-process via ONNX Runtime (`ort`), with an in-memory LRU cache and pooled worker sessions.
 - **Cold-start track projection (ACARec)**: `acarec_audio.onnx` projects unseen tracks into the shared embedding space by attending over the known artist's existing catalog (artist-catalog attention) with metadata-only content features (genres, title flags, duration/year). No audio analysis or third-party audio features.
 - **Stateless multi-interest personalization**: `POST /v1/profile/build` clusters a user's library items via multi-start weighted spherical k-means into a compact, client-held `TasteProfile` (1–16 L2-normalized centers + weights + auto-labeled top genres). Clients store the profile locally and attach it to `/v1/recommend/*` or `/v1/rerank/*` for seedless "For You" recommendations or adaptive seeded personalization — with zero server-side user state.
@@ -26,22 +26,24 @@ Supports track, album, and artist similarity, multi-seed playlists with positive
 
 ## Bundles
 
-Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2`](https://huggingface.co/nchapman/tacet-recommender-v8.2):
+Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.3`](https://huggingface.co/nchapman/tacet-recommender-v8.3):
+
+> **v8.3** removes discontinued third-party audio features end-to-end (API `audio_filters`, per-track `audio_features`, ACARec audio inputs — the projector now uses metadata + artist-catalog attention only) and rebalances the mini bundle to **120k tracks / 80k LPs / 120k artists**, chosen by a fixed-ground-truth semi-cold-start evaluation sweep. Embeddings and the ACARec ONNX are unchanged from v8.2; profiles built against v8.2 bundles must be rebuilt (`model_version` mismatch is reported explicitly).
 
 | Bundle | Disk Size | Warm RSS | Tracks | Albums (LPs) | Artists | Quantization |
 |---|---:|---:|---:|---:|---:|---|
-| **`v8.2-full`** | `3.25 GB` | `~2.4 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `B1+RHT` HNSW + `int8` |
-| **`v8.2-lite`** | `1.03 GB` | `~1.4 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `B1+RHT` HNSW + `NF4+RHT` |
-| **`v8.2-mini`** | `474 MB` | `~780 MB` | `100,000` | `50,000` (`50,000`) | `60,000` | `B1+RHT` HNSW + `NF4+RHT` |
+| **`v8.3-full`** | `3.25 GB` | `~2.4 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `B1+RHT` HNSW + `int8` |
+| **`v8.3-lite`** | `1.03 GB` | `~1.4 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `B1+RHT` HNSW + `NF4+RHT` |
+| **`v8.3-mini`** | `588 MB` | `~900 MB` | `120,000` | `80,000` (`80,000`) | `120,000` | `B1+RHT` HNSW + `NF4+RHT` |
 
 ### Measured HTTP Latency (Apple Silicon CPU, single binary)
 
-| Endpoint | `v8.2-full` | `v8.2-lite` | `v8.2-mini` |
+| Endpoint | `v8.3-full` | `v8.3-lite` | `v8.3-mini` |
 |---|---:|---:|---:|
-| `GET /v1/similar/artists` | `5.3 ms` | `5.5 ms` | `5.2 ms` |
-| `POST /v1/recommend/recordings` (artist/recording seeds) | `1.7 ms` | `1.6 ms` | `1.4 ms` |
-| `POST /v1/recommend/recordings` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` | `16.8 ms` |
-| `POST /v1/recommend/recordings` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` | `16.4 ms` |
+| `GET /v1/similar/artists` | `5.3 ms` | `5.5 ms` | `4.3 ms` |
+| `POST /v1/recommend/recordings` (artist/recording seeds) | `1.7 ms` | `1.6 ms` | `1.8 ms` |
+| `POST /v1/recommend/recordings` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` | `12.1 ms` |
+| `POST /v1/recommend/recordings` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` | `14.4 ms` |
 
 ---
 
@@ -50,13 +52,13 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2
 ### 1. Download a bundle
 
 ```bash
-# Downloads v8.2-mini (~474 MB, fits in 1 GB RAM) into ./bundles/v8.2-mini
+# Downloads v8.3-mini (~588 MB, fits in 1 GB RAM) into ./bundles/v8.3-mini
 ./scripts/download-bundle.sh mini
 
-# Or v8.2-lite (~1.03 GB, default)
+# Or v8.3-lite (~1.03 GB, default)
 ./scripts/download-bundle.sh lite
 
-# Or v8.2-full (~3.25 GB, full 1.68M catalog)
+# Or v8.3-full (~3.25 GB, full 1.68M catalog)
 ./scripts/download-bundle.sh full
 ```
 
@@ -68,13 +70,13 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.2
 cargo build --release -p tacet-rec-server
 
 ./target/release/tacet-rec-server \
-  --bundle ./bundles/v8.2-lite \
+  --bundle ./bundles/v8.3-lite \
   --bind 0.0.0.0:8080
 
 # Enable the embedded web demo & API playground at http://localhost:8080/
 # (build web/ first with `cd web && npm install && npm run build`)
 ./target/release/tacet-rec-server \
-  --bundle ./bundles/v8.2-lite \
+  --bundle ./bundles/v8.3-lite \
   --bind 0.0.0.0:8080 \
   --ui
 
@@ -82,7 +84,7 @@ cargo build --release -p tacet-rec-server
 # Boots in ~40 ms at ~120 MB RSS (~160 MB after track/artist queries);
 # ONNX Vibe & ACARec run on-demand and free their sessions immediately after use.
 ./target/release/tacet-rec-server \
-  --bundle ./bundles/v8.2-mini \
+  --bundle ./bundles/v8.3-mini \
   --bind 0.0.0.0:8080 \
   --low-memory
 ```
@@ -94,7 +96,7 @@ Or with Docker:
 ```bash
 docker build -t tacet-rec-server .
 docker run --rm -p 8080:8080 \
-  -v "$(pwd)/bundles/v8.2-lite:/bundle:ro" \
+  -v "$(pwd)/bundles/v8.3-lite:/bundle:ro" \
   tacet-rec-server
 ```
 
@@ -215,8 +217,8 @@ The workspace is split into two crates:
 # Unit & HTTP integration tests (no bundle required)
 cargo test --release
 
-# Full golden parity suite against v8.2-lite
-TACET_V8_2_LITE_DIR=./bundles/v8.2-lite cargo test --release
+# Full golden parity suite against v8.3-lite
+TACET_V8_2_LITE_DIR=./bundles/v8.3-lite cargo test --release
 
 # Generate Rustdoc API documentation (strict zero-warning check)
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --open

@@ -8,21 +8,23 @@ tags:
   - information-retrieval
 ---
 
-# Tacet Recommender v8.2 Bundles
+# Tacet Recommender v8.3 Bundles
 
 Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://github.com/nchapman/tacet-recommender) — a stateless, pure-Rust MusicBrainz-native music recommendation engine.
+
+**v8.3 changes:** discontinued third-party audio features are removed end-to-end (no `audio_features` payloads, no `audio_filters`, ACARec content features are metadata-only with the audio input dims held at zero). The mini bundle mix is rebalanced to 120k tracks / 80k LPs / 120k artists based on a data-driven semi-cold-start sweep. Embeddings, ANN indices, and the ACARec ONNX weights are otherwise identical to v8.2.
 
 ## Available Variants
 
 | Directory | Size | Tracks | Albums (Studio LPs) | Artists | Genres | Storage Format |
 |---|---:|---:|---:|---:|---:|---|
-| `v8.2-full/model/` | `3.25 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `int8` |
-| `v8.2-lite/model/` | `1.03 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
-| `v8.2-mini/model/` | `474 MB` | `100,000` | `50,000` (`50,000`) | `60,000` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
+| `v8.3-full/model/` | `3.25 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `int8` |
+| `v8.3-lite/model/` | `1.03 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
+| `v8.3-mini/model/` | `588 MB` | `120,000` | `80,000` (`80,000`) | `120,000` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
 
-- **`v8.2-full`**: full 1.68M-track catalog with per-row `int8` quantized 512-d embeddings. Recommended for production servers with `>= 4 GB` RAM.
-- **`v8.2-lite`**: top 400k tracks & 150k studio LPs with 4-bit `NF4 + RHT` quantized embeddings (`~1.4 GB` warm RSS). Recommended default for laptops and general servers.
-- **`v8.2-mini`**: top 100k tracks, 50k studio LPs, and 60k artists with full multilingual Vibe + ACARec (`~780 MB` warm RSS). Fits comfortably inside a 1 GB RAM VPS, Raspberry Pi, or embedded desktop app.
+- **`v8.3-full`**: full 1.68M-track catalog with per-row `int8` quantized 512-d embeddings. Recommended for production servers with `>= 4 GB` RAM.
+- **`v8.3-lite`**: top 400k tracks & 150k studio LPs with 4-bit `NF4 + RHT` quantized embeddings (`~1.4 GB` warm RSS). Recommended default for laptops and general servers.
+- **`v8.3-mini`**: top 120k tracks, 80k studio LPs, and 120k artists with full multilingual Vibe + ACARec (`~900 MB` warm footprint). Fits inside a 1 GB RAM VPS, Raspberry Pi, or embedded desktop app. Mix selected by a fixed-ground-truth semi-cold-start / warm / album-level evaluation sweep over 24 candidate budgets.
 
 ## Technical Overview
 
@@ -30,7 +32,7 @@ Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://githu
    Tracks (recording MBIDs), albums (release-group MBIDs), artists (artist MBIDs), and genres are embedded into a single L2-normalized 512-d space trained from large-scale playlist co-occurrence crawled across public music services together with MusicBrainz catalog and relationship metadata.
 2. **Binary + Quantized Retrieval**:
    - Candidate retrieval uses 1-bit Randomized Hadamard Transform (`B1 + RHT`) HNSW graphs (`*_b1.usearch` + `rht_signs.npy`).
-   - Reranking uses memory-mapped `int8` (`v8.2-full`) or 4-bit NormalFloat `NF4 + RHT` (`v8.2-lite`) embeddings.
+   - Reranking uses memory-mapped `int8` (`v8.3-full`) or 4-bit NormalFloat `NF4 + RHT` (`v8.3-lite`) embeddings.
 3. **Natural-Language Vibe Search (`vibe_encoder_int8.onnx` + `vibe_head.onnx`)**:
    Maps free-text mood/vibe descriptions directly into the 512-d music space using an INT8-quantized multilingual text encoder (`intfloat/multilingual-e5-small`) followed by an INT8 projection head.
 4. **Cold-Start Track Projector (`acarec_audio.onnx`)**:
@@ -54,7 +56,7 @@ Each `<variant>/model/` directory is completely self-contained:
 git clone https://github.com/nchapman/tacet-recommender
 cd tacet-recommender
 ./scripts/download-bundle.sh lite
-cargo run --release -p tacet-rec-server -- --bundle ./bundles/v8.2-lite --bind 0.0.0.0:8080
+cargo run --release -p tacet-rec-server -- --bundle ./bundles/v8.3-lite --bind 0.0.0.0:8080
 ```
 
 ## Privacy & Licensing
