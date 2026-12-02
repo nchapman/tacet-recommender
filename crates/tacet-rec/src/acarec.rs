@@ -31,7 +31,6 @@ pub struct ContentRecord<'a> {
     pub duration_ms: Option<f64>,
     pub explicit: bool,
     pub release_year: Option<i32>,
-    pub audio_features: Option<&'a HashMap<String, f64>>,
 }
 
 static RE_REMIX: LazyLock<Regex> =
@@ -135,10 +134,11 @@ impl OnnxAcaRecEncoder {
         }
     }
 
-    /// Exact match with `build_audio_and_metadata_features` in `src/music_rec/models/acarec.py`.
+    /// Metadata-only content features (genres + title flags + duration/explicit/year).
+    /// The trailing 12 audio dims of the trained `content_dim` stay zero with the
+    /// audio-indicator dim unset, exactly matching the no-audio training regime.
     pub fn build_features(&self, rec: &ContentRecord<'_>) -> Vec<f32> {
         let n_genres = self.genre_to_idx.len();
-        let base_dim = n_genres + 9;
         let mut out = vec![0.0f32; self.content_dim];
 
         for g in rec.genres {
@@ -180,24 +180,6 @@ impl OnnxAcaRecEncoder {
             .map(|y| ((y as f64 - 2010.0) / 15.0) as f32)
             .unwrap_or(0.0);
 
-        if let Some(af) = rec.audio_features
-            && !af.is_empty()
-            && base_dim + 12 <= self.content_dim
-        {
-            let get = |k: &str, def: f64| af.get(k).copied().unwrap_or(def);
-            out[base_dim] = get("danceability", 0.5) as f32;
-            out[base_dim + 1] = get("energy", 0.5) as f32;
-            out[base_dim + 2] = ((get("loudness", -10.0) + 10.0) / 10.0) as f32;
-            out[base_dim + 3] = get("speechiness", 0.05) as f32;
-            out[base_dim + 4] = get("acousticness", 0.2) as f32;
-            out[base_dim + 5] = get("instrumentalness", 0.0) as f32;
-            out[base_dim + 6] = get("liveness", 0.15) as f32;
-            out[base_dim + 7] = get("valence", 0.5) as f32;
-            out[base_dim + 8] = ((get("tempo", 120.0) - 120.0) / 35.0) as f32;
-            out[base_dim + 9] = (get("key", 0.0) / 11.0) as f32;
-            out[base_dim + 10] = get("mode", 0.0) as f32;
-            out[base_dim + 11] = 1.0;
-        }
         out
     }
 

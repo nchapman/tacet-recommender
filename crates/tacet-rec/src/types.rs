@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeightedSeed {
@@ -55,106 +54,8 @@ pub struct ColdRecordingSeed {
     pub duration_ms: Option<f64>,
     pub release_year: Option<i32>,
     pub explicit: Option<bool>,
-    pub audio_features: Option<HashMap<String, f64>>,
     #[serde(default = "default_weight")]
     pub weight: f32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AudioFilters {
-    pub min_tempo: Option<f32>,
-    pub max_tempo: Option<f32>,
-    pub min_energy: Option<f32>,
-    pub max_energy: Option<f32>,
-    pub min_danceability: Option<f32>,
-    pub max_danceability: Option<f32>,
-    pub min_valence: Option<f32>,
-    pub max_valence: Option<f32>,
-    pub min_acousticness: Option<f32>,
-    pub max_acousticness: Option<f32>,
-}
-
-impl AudioFilters {
-    pub fn is_active(&self) -> bool {
-        self.min_tempo.is_some()
-            || self.max_tempo.is_some()
-            || self.min_energy.is_some()
-            || self.max_energy.is_some()
-            || self.min_danceability.is_some()
-            || self.max_danceability.is_some()
-            || self.min_valence.is_some()
-            || self.max_valence.is_some()
-            || self.min_acousticness.is_some()
-            || self.max_acousticness.is_some()
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        let pairs = [
-            ("min_tempo", self.min_tempo, "max_tempo", self.max_tempo),
-            ("min_energy", self.min_energy, "max_energy", self.max_energy),
-            (
-                "min_danceability",
-                self.min_danceability,
-                "max_danceability",
-                self.max_danceability,
-            ),
-            (
-                "min_valence",
-                self.min_valence,
-                "max_valence",
-                self.max_valence,
-            ),
-            (
-                "min_acousticness",
-                self.min_acousticness,
-                "max_acousticness",
-                self.max_acousticness,
-            ),
-        ];
-        for (lo_k, lo, hi_k, hi) in pairs {
-            if let (Some(a), Some(b)) = (lo, hi)
-                && a > b
-            {
-                return Err(format!("{lo_k} ({a}) must be <= {hi_k} ({b})"));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn matches(&self, af: Option<&HashMap<String, f32>>) -> bool {
-        if !self.is_active() {
-            return true;
-        }
-        let Some(af) = af else {
-            return false;
-        };
-        let checks = [
-            ("tempo", self.min_tempo, self.max_tempo),
-            ("energy", self.min_energy, self.max_energy),
-            ("danceability", self.min_danceability, self.max_danceability),
-            ("valence", self.min_valence, self.max_valence),
-            ("acousticness", self.min_acousticness, self.max_acousticness),
-        ];
-        for (k, lo, hi) in checks {
-            if lo.is_none() && hi.is_none() {
-                continue;
-            }
-            let Some(&v) = af.get(k) else {
-                return false;
-            };
-            if let Some(min_v) = lo
-                && v < min_v
-            {
-                return false;
-            }
-            if let Some(max_v) = hi
-                && v > max_v
-            {
-                return false;
-            }
-        }
-        true
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,7 +75,6 @@ pub struct RecordingItem {
     pub release_group_mbid: Option<String>,
     pub release_group_title: String,
     pub genres: Vec<String>,
-    pub audio_features: Option<HashMap<String, f32>>,
     pub score: f32,
 }
 
@@ -299,7 +199,6 @@ pub struct RecordingRecommendOptions {
     pub neg_beta: f32,
     pub neg_tau: f32,
     pub exclude_recording_mbids: Vec<String>,
-    pub audio_filters: Option<AudioFilters>,
     pub profile: Option<TasteProfile>,
     pub personalization: f32,
 }
@@ -317,7 +216,6 @@ impl Default for RecordingRecommendOptions {
             neg_beta: 0.65,
             neg_tau: 0.12,
             exclude_recording_mbids: Vec::new(),
-            audio_filters: None,
             profile: None,
             personalization: 0.25,
         }
@@ -399,7 +297,6 @@ pub struct RerankOptions {
     pub lse_temp: f32,
     pub neg_beta: f32,
     pub neg_tau: f32,
-    pub audio_filters: Option<AudioFilters>,
     pub profile: Option<TasteProfile>,
     pub personalization: f32,
 }
@@ -414,7 +311,6 @@ impl Default for RerankOptions {
             lse_temp: 3.0,
             neg_beta: 0.65,
             neg_tau: 0.12,
-            audio_filters: None,
             profile: None,
             personalization: 0.25,
         }
@@ -539,31 +435,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_filters_matches_ranges_and_missing_features() {
-        let empty = AudioFilters::default();
-        assert!(!empty.is_active());
-        assert!(empty.matches(None));
-
-        let filter = AudioFilters {
-            min_tempo: Some(100.0),
-            max_tempo: Some(130.0),
-            min_energy: Some(0.5),
-            ..Default::default()
-        };
-        assert!(filter.is_active());
-        assert!(!filter.matches(None));
-
-        let ok = HashMap::from([("tempo".into(), 120.0), ("energy".into(), 0.7)]);
-        assert!(filter.matches(Some(&ok)));
-
-        let too_slow = HashMap::from([("tempo".into(), 80.0), ("energy".into(), 0.7)]);
-        assert!(!filter.matches(Some(&too_slow)));
-
-        let missing_energy = HashMap::from([("tempo".into(), 120.0)]);
-        assert!(!filter.matches(Some(&missing_energy)));
-    }
-
-    #[test]
     fn wire_types_serialize_canonical_snake_case() {
         let item = RecordingItem {
             recording_mbid: "00000000-0000-0000-0000-000000000001".into(),
@@ -577,7 +448,6 @@ mod tests {
             release_group_mbid: Some("00000000-0000-0000-0000-000000000004".into()),
             release_group_title: "Album".into(),
             genres: vec!["shoegaze".into()],
-            audio_features: None,
             score: 0.9,
         };
         let v = serde_json::to_value(&item).unwrap();

@@ -587,14 +587,12 @@ components:
     ColdRecordingSeed:
       type: object
       properties:
-        artist_mbids:
-          type: array
-          items:
-            type: string
-        artist_names:
-          type: array
-          items:
-            type: string
+        artist_mbid:
+          type: [string, 'null']
+        artist_name:
+          type: [string, 'null']
+        title:
+          type: [string, 'null']
         genres:
           type: array
           items:
@@ -602,55 +600,12 @@ components:
         release_year:
           type: [integer, 'null']
         duration_ms:
-          type: [integer, 'null']
+          type: [number, 'null']
         explicit:
           type: [boolean, 'null']
-        tempo:
-          type: [number, 'null']
-        energy:
-          type: [number, 'null']
-        danceability:
-          type: [number, 'null']
-        valence:
-          type: [number, 'null']
-        acousticness:
-          type: [number, 'null']
-        instrumentalness:
-          type: [number, 'null']
-        speechiness:
-          type: [number, 'null']
-        liveness:
-          type: [number, 'null']
-        loudness:
-          type: [number, 'null']
         weight:
           type: number
           default: 1.0
-
-    AudioFilters:
-      type: object
-      properties:
-        tempo_min: { type: [number, 'null'] }
-        tempo_max: { type: [number, 'null'] }
-        energy_min: { type: [number, 'null'] }
-        energy_max: { type: [number, 'null'] }
-        danceability_min: { type: [number, 'null'] }
-        danceability_max: { type: [number, 'null'] }
-        valence_min: { type: [number, 'null'] }
-        valence_max: { type: [number, 'null'] }
-        acousticness_min: { type: [number, 'null'] }
-        acousticness_max: { type: [number, 'null'] }
-        instrumentalness_min: { type: [number, 'null'] }
-        instrumentalness_max: { type: [number, 'null'] }
-        loudness_min: { type: [number, 'null'] }
-        loudness_max: { type: [number, 'null'] }
-        speechiness_min: { type: [number, 'null'] }
-        speechiness_max: { type: [number, 'null'] }
-        liveness_min: { type: [number, 'null'] }
-        liveness_max: { type: [number, 'null'] }
-        require_features:
-          type: boolean
-          default: false
 
     ProfileCenter:
       type: object
@@ -893,7 +848,6 @@ components:
         novelty: { type: number, minimum: -1.0, maximum: 2.0, default: 0.0 }
         diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.0 }
         exclude_recording_mbids: { type: array, items: { type: string } }
-        audio_filters: { $ref: '#/components/schemas/AudioFilters' }
         profile: { $ref: '#/components/schemas/TasteProfile' }
         personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
 
@@ -958,7 +912,6 @@ components:
         artist_spacing: { type: integer, minimum: 0, maximum: 20, default: 2 }
         novelty: { type: number, minimum: -1.0, maximum: 2.0, default: 0.0 }
         diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.0 }
-        audio_filters: { $ref: '#/components/schemas/AudioFilters' }
         profile: { $ref: '#/components/schemas/TasteProfile' }
         personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
       required: [recent_recordings]
@@ -981,7 +934,6 @@ components:
         diversity: { type: number, minimum: 0.0, maximum: 1.0, default: 0.0 }
         novelty: { type: number, minimum: -1.0, maximum: 2.0, default: 0.0 }
         max_per_artist: { type: integer, minimum: 0, maximum: 100, default: 0 }
-        audio_filters: { $ref: '#/components/schemas/AudioFilters' }
         profile: { $ref: '#/components/schemas/TasteProfile' }
         personalization: { type: number, minimum: 0.0, maximum: 0.6, default: 0.25 }
       required: [candidates]

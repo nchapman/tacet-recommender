@@ -125,14 +125,8 @@ fn golden_parity_v8_2_lite() {
         );
     }
 
-    // 3. Exact ONNX ACARec parity
+    // 3. Exact ONNX ACARec parity (metadata-only content; audio features removed in v8.3)
     let rh = &fixture.ids["radiohead"];
-    let mut af = HashMap::new();
-    af.insert("tempo".to_string(), 88.0);
-    af.insert("energy".to_string(), 0.25);
-    af.insert("valence".to_string(), 0.30);
-    af.insert("danceability".to_string(), 0.35);
-    af.insert("acousticness".to_string(), 0.85);
     let ac = eng
         .predict_cold_recording(&ColdRecordingSeed {
             artist_mbid: Some(rh.clone()),
@@ -142,7 +136,6 @@ fn golden_parity_v8_2_lite() {
             duration_ms: Some(240_000.0),
             release_year: None,
             explicit: Some(false),
-            audio_features: Some(af),
             weight: 1.0,
         })
         .expect("acarec")

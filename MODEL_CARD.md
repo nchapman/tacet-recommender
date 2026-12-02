@@ -34,7 +34,7 @@ Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://githu
 3. **Natural-Language Vibe Search (`vibe_encoder_int8.onnx` + `vibe_head.onnx`)**:
    Maps free-text mood/vibe descriptions directly into the 512-d music space using an INT8-quantized multilingual text encoder (`intfloat/multilingual-e5-small`) followed by an INT8 projection head.
 4. **Cold-Start Track Projector (`acarec_audio.onnx`)**:
-   Projects unseen tracks into the shared space from structured audio features and/or known-artist track context.
+   Projects unseen tracks into the shared space by attending over the known artist's existing catalog with metadata-only content features (genres, title flags, duration/year). No audio features.
 
 ## Bundle Contents
 

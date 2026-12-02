@@ -47,7 +47,6 @@ export interface RecordingItem {
   release_group_mbid: string | null;
   release_group_title: string;
   genres: string[];
-  audio_features: Record<string, number> | null;
   score: number;
 }
 

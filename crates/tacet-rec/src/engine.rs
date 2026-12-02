@@ -763,26 +763,15 @@ impl RecommenderEngine {
                 .collect();
             if !kept.is_empty() {
                 let mut metas = Vec::with_capacity(kept.len());
-                let mut ctx_afs: Vec<Option<HashMap<String, f64>>> = Vec::with_capacity(kept.len());
                 let mut ctx_embs = Vec::with_capacity(kept.len());
                 for (tid, idx) in &kept {
-                    let tm = self.metadata.get_track(tid);
-                    let af64 = tm.as_ref().and_then(|m| {
-                        m.audio_features.as_ref().map(|af| {
-                            af.iter()
-                                .map(|(k, &v)| (k.clone(), v as f64))
-                                .collect::<HashMap<String, f64>>()
-                        })
-                    });
-                    metas.push(tm);
-                    ctx_afs.push(af64);
+                    metas.push(self.metadata.get_track(tid));
                     ctx_embs.push(self.track_emb.get_row(*idx));
                 }
                 let empty_genres: Vec<String> = Vec::new();
                 let ctx_recs: Vec<ContentRecord<'_>> = metas
                     .iter()
-                    .zip(ctx_afs.iter())
-                    .map(|(tm, af)| ContentRecord {
+                    .map(|tm| ContentRecord {
                         title: tm.as_ref().map(|m| m.title.as_str()).unwrap_or(""),
                         genres: tm
                             .as_ref()
@@ -791,7 +780,6 @@ impl RecommenderEngine {
                         duration_ms: None,
                         explicit: false,
                         release_year: None,
-                        audio_features: af.as_ref(),
                     })
                     .collect();
                 let target = ContentRecord {
@@ -800,7 +788,6 @@ impl RecommenderEngine {
                     duration_ms: seed.duration_ms,
                     explicit: seed.explicit.unwrap_or(false),
                     release_year: seed.release_year,
-                    audio_features: seed.audio_features.as_ref(),
                 };
                 match acarec.predict(&target, &ctx_recs, &ctx_embs) {
                     Ok(vec) => return Ok(Some((vec, "artist_catalog_attention".to_string()))),
@@ -1110,7 +1097,8 @@ impl RecommenderEngine {
 
         let resolved_count = vecs.len();
         let unresolved_count = unresolved_items.len();
-        let raw_clusters = spherical_kmeans(&vecs, &weights, opts.k, opts.max_clusters.clamp(1, 16));
+        let raw_clusters =
+            spherical_kmeans(&vecs, &weights, opts.k, opts.max_clusters.clamp(1, 16));
 
         // Auto-label each cluster with its top-3 nearest genres from genre_emb.
         let centers: Vec<ProfileCenter> = if raw_clusters.is_empty() {
@@ -1850,9 +1838,6 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RecordingRecommendOptions,
     ) -> Result<RecordingRecommendationResponse> {
-        if let Some(ref af) = opts.audio_filters {
-            af.validate().map_err(RecError::InvalidRequest)?;
-        }
         let (query_opt, pos, neg, resolved_info, unresolved, boost_profile, is_seedless_profile) =
             self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
         let Some(q_vec) = query_opt else {
@@ -1928,7 +1913,6 @@ impl RecommenderEngine {
             }
         }
 
-        let active_audio = opts.audio_filters.as_ref().is_some_and(|a| a.is_active());
         let vibe_dec_range = parse_mood_decade_range(&pos_mood_texts);
         let suppress_worship = !pos_mood_texts.is_empty()
             && !is_religious_mood(&pos_mood_texts)
@@ -1942,7 +1926,7 @@ impl RecommenderEngine {
             .track_ids
             .len()
             .min((opts.limit * 15).max(500) + opts.exclude_recording_mbids.len().min(1500));
-        if active_audio || vibe_dec_range.is_some() || suppress_worship {
+        if vibe_dec_range.is_some() || suppress_worship {
             pool_k = self.track_ids.len().min(pool_k.max(5000));
         }
 
@@ -2022,8 +2006,8 @@ impl RecommenderEngine {
             }
         }
 
-        // Apply hard per-track filters BEFORE MMR so excluded, non-music, worship, or
-        // audio-filtered tracks never consume MMR slots or distort pairwise diversity.
+        // Apply hard per-track filters BEFORE MMR so excluded, non-music, or worship
+        // tracks never consume MMR slots or distort pairwise diversity.
         let mut sorted_pos: Vec<usize> = (0..scores.len()).collect();
         sorted_pos.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
 
@@ -2047,11 +2031,6 @@ impl RecommenderEngine {
                 continue;
             }
             if suppress_worship && has_worship_genres(&tm.genres) {
-                continue;
-            }
-            if let Some(ref af) = opts.audio_filters
-                && !af.matches(tm.audio_features.as_ref())
-            {
                 continue;
             }
             valid_pos.push(pos_i);
@@ -2196,7 +2175,6 @@ impl RecommenderEngine {
                 release_group_mbid: tm.album_id.clone(),
                 release_group_title: tm.album_title.clone(),
                 genres: tm.genres.clone(),
-                audio_features: tm.audio_features.clone(),
                 score,
             });
         }
@@ -2364,7 +2342,9 @@ impl RecommenderEngine {
             // Probe ALL profile centers proportionally, skipping averaged q_vec and dead sort.
             let mut raw_lp_keys: Vec<usize> = Vec::new();
             let mut seen: HashSet<usize> = HashSet::new();
-            let min_per_center = (lp_k / pos.len()).clamp(150, 500).min(self.album_lp_ids.len());
+            let min_per_center = (lp_k / pos.len())
+                .clamp(150, 500)
+                .min(self.album_lp_ids.len());
             let total_budget = (lp_k * 2).min(self.album_lp_ids.len());
             for rs in &pos {
                 let per_k = ((total_budget as f32 * rs.weight).round() as usize)
@@ -3223,9 +3203,7 @@ impl RecommenderEngine {
         };
 
         let profile_boost = if opts.personalization.clamp(0.0, 0.6) > 1e-5 {
-            self.validate_profile(opts.profile.as_ref())
-                .ok()
-                .flatten()
+            self.validate_profile(opts.profile.as_ref()).ok().flatten()
         } else {
             None
         };
@@ -3343,8 +3321,7 @@ impl RecommenderEngine {
             )
             .scores;
 
-        let needs_meta_upfront =
-            opts.audio_filters.is_some() || opts.novelty.abs() > 1e-6 || opts.max_per_artist > 0;
+        let needs_meta_upfront = opts.novelty.abs() > 1e-6 || opts.max_per_artist > 0;
 
         let mut kept: Vec<(usize, String, f32, Option<Arc<crate::sqlite::TrackMeta>>)> =
             Vec::with_capacity(cand_idxs.len());
@@ -3354,12 +3331,6 @@ impl RecommenderEngine {
             } else {
                 None
             };
-            if let Some(ref af) = opts.audio_filters {
-                let taf = tm.as_ref().and_then(|m| m.audio_features.as_ref());
-                if !af.matches(taf) {
-                    continue;
-                }
-            }
             if opts.novelty.abs() > 1e-6
                 && let Some(ref m) = tm
             {
@@ -3415,7 +3386,7 @@ impl RecommenderEngine {
                     fetched_tm = self.metadata.get_track(tid);
                     &fetched_tm
                 };
-                let (title, artists, rg_mbid, rg_title, isrc, work_mbid, genres, af) =
+                let (title, artists, rg_mbid, rg_title, isrc, work_mbid, genres) =
                     if let Some(m) = tm {
                         let artists: Vec<ArtistRef> = m
                             .artist_ids
@@ -3434,7 +3405,6 @@ impl RecommenderEngine {
                             m.isrc.clone(),
                             m.work_id.clone(),
                             m.genres.clone(),
-                            m.audio_features.clone(),
                         )
                     } else {
                         (
@@ -3445,7 +3415,6 @@ impl RecommenderEngine {
                             None,
                             None,
                             Vec::new(),
-                            None,
                         )
                     };
                 RecordingItem {
@@ -3457,7 +3426,6 @@ impl RecommenderEngine {
                     release_group_mbid: rg_mbid,
                     release_group_title: rg_title,
                     genres,
-                    audio_features: af,
                     score: (score * 10_000.0).round() / 10_000.0,
                 }
             })
@@ -3481,8 +3449,15 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankReleaseGroupsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, _boost_profile, _is_seedless_profile) =
-            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
+        let (
+            q_opt,
+            pos,
+            neg,
+            resolved_info,
+            unresolved_seeds,
+            _boost_profile,
+            _is_seedless_profile,
+        ) = self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
         let mut cand_idxs = Vec::new();
@@ -3662,8 +3637,15 @@ impl RecommenderEngine {
         cold_recordings: &[ColdRecordingSeed],
         opts: &RerankOptions,
     ) -> Result<RerankArtistsResponse> {
-        let (q_opt, pos, neg, resolved_info, unresolved_seeds, _boost_profile, _is_seedless_profile) =
-            self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
+        let (
+            q_opt,
+            pos,
+            neg,
+            resolved_info,
+            unresolved_seeds,
+            _boost_profile,
+            _is_seedless_profile,
+        ) = self.resolve_seeds_or_profile(seeds, cold_recordings, opts.profile.as_ref())?;
 
         let mut seen = HashSet::new();
         let mut cand_idxs = Vec::new();

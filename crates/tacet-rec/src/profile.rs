@@ -129,7 +129,8 @@ pub fn spherical_kmeans(
     let mut best_assign: Vec<usize> = Vec::new();
 
     for restart in 0..num_restarts {
-        let mut rng = SplitMix64(0x5441_4345_5400_0001u64 ^ ((restart as u64) * 0x9E37_79B9_7F4A_7C15));
+        let mut rng =
+            SplitMix64(0x5441_4345_5400_0001u64 ^ ((restart as u64) * 0x9E37_79B9_7F4A_7C15));
         let mut centers: Vec<Vec<f32>> = Vec::with_capacity(k_target);
 
         // First center: weighted sample proportional to w_i (restart 0 uses max-weight item).
@@ -392,11 +393,7 @@ fn run_lloyd(
 ///   cross-genre averaging penalties.
 /// - Scale-preserving: remains in the same cosine range as single-seed similarity.
 #[inline]
-pub fn profile_affinity_from_sims(
-    sims: &[f32],
-    weights: &[f32],
-    bg_means: Option<&[f32]>,
-) -> f32 {
+pub fn profile_affinity_from_sims(sims: &[f32], weights: &[f32], bg_means: Option<&[f32]>) -> f32 {
     if sims.is_empty() {
         return 0.0;
     }
@@ -493,7 +490,11 @@ mod tests {
         assert_eq!(clusters.len(), 2);
         // Neither real cluster should have any leakage from dimension 7!
         for c in &clusters {
-            assert!(c.vector[7].abs() < 1e-4, "outlier leaked into cluster: {}", c.vector[7]);
+            assert!(
+                c.vector[7].abs() < 1e-4,
+                "outlier leaked into cluster: {}",
+                c.vector[7]
+            );
         }
     }
 
@@ -503,6 +504,9 @@ mod tests {
         // Cluster 1 has raw sim 0.60 (niche bg_mean=0.02 -> centered 0.58)
         let raw_0 = profile_affinity_from_sims(&[0.72, 0.10], &[0.5, 0.5], Some(&[0.25, 0.02]));
         let raw_1 = profile_affinity_from_sims(&[0.10, 0.60], &[0.5, 0.5], Some(&[0.25, 0.02]));
-        assert!(raw_1 > raw_0, "niche centered match ({raw_1}) should beat hub ({raw_0})");
+        assert!(
+            raw_1 > raw_0,
+            "niche centered match ({raw_1}) should beat hub ({raw_0})"
+        );
     }
 }

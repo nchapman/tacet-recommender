@@ -18,7 +18,6 @@ pub struct TrackMeta {
     pub isrc: Option<String>,
     pub genres: Vec<String>,
     pub popularity: i64,
-    pub audio_features: Option<HashMap<String, f32>>,
     pub work_id: Option<String>,
     pub acclaim: f32,
 }
@@ -40,7 +39,6 @@ pub struct AlbumMeta {
     pub cohesion: Option<f64>,
     pub canonical_album_id: Option<String>,
     pub acclaim: Option<f64>,
-    pub audio_profile: Option<Vec<f32>>,
     pub musicology: Option<HashMap<String, f64>>,
     #[serde(default)]
     pub genres: Vec<String>,
@@ -164,14 +162,13 @@ impl MetadataStore {
             .with_conn(|conn| {
                 conn.query_row(
                     "SELECT track_id, title, artist_ids, artist_names, album_id, album_title, \
-                     isrc, genres, popularity, audio_features, work_id, acclaim \
+                     isrc, genres, popularity, work_id, acclaim \
                      FROM tracks WHERE track_id = ?1",
                     [track_id],
                     |row| {
                         let artist_ids_j: Option<String> = row.get(2)?;
                         let artist_names_j: Option<String> = row.get(3)?;
                         let genres_j: Option<String> = row.get(7)?;
-                        let af_j: Option<String> = row.get(9)?;
                         Ok(Arc::new(TrackMeta {
                             track_id: row.get(0)?,
                             title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -188,9 +185,8 @@ impl MetadataStore {
                                 .and_then(|s| serde_json::from_str(&s).ok())
                                 .unwrap_or_default(),
                             popularity: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-                            audio_features: af_j.and_then(|s| serde_json::from_str(&s).ok()),
-                            work_id: row.get(10)?,
-                            acclaim: row.get::<_, Option<f64>>(11)?.unwrap_or(0.0) as f32,
+                            work_id: row.get(9)?,
+                            acclaim: row.get::<_, Option<f64>>(10)?.unwrap_or(0.0) as f32,
                         }))
                     },
                 )

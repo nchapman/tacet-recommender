@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 use tacet_rec::{
-    ArtistRecommendOptions, AudioFilters, ColdRecordingSeed, LoadOptions, RecError,
+    ArtistRecommendOptions, ColdRecordingSeed, LoadOptions, RecError,
     RecommenderEngine, RecordingRecommendOptions, ReleaseGroupRecommendOptions, ResolveQuery,
     SeedSpec, SeedType, WeightedSeed,
 };
@@ -257,7 +257,6 @@ struct RecommendRecordingsBody {
     diversity: f32,
     #[serde(default)]
     exclude_recording_mbids: Vec<String>,
-    audio_filters: Option<AudioFilters>,
     #[serde(default)]
     profile: Option<tacet_rec::TasteProfile>,
     #[serde(default = "default_personalization")]
@@ -353,8 +352,6 @@ struct RecommendNextBody {
     #[serde(default)]
     diversity: f32,
     #[serde(default)]
-    audio_filters: Option<AudioFilters>,
-    #[serde(default)]
     profile: Option<tacet_rec::TasteProfile>,
     #[serde(default = "default_personalization")]
     personalization: f32,
@@ -398,8 +395,6 @@ struct RerankBody {
     novelty: f32,
     #[serde(default)]
     max_per_artist: usize,
-    #[serde(default)]
-    audio_filters: Option<AudioFilters>,
     #[serde(default)]
     profile: Option<tacet_rec::TasteProfile>,
     #[serde(default = "default_personalization")]
@@ -680,7 +675,6 @@ async fn recommend_recordings(
         novelty: body.novelty.clamp(-1.0, 2.0),
         diversity: body.diversity.clamp(0.0, 1.0),
         exclude_recording_mbids: body.exclude_recording_mbids,
-        audio_filters: body.audio_filters,
         profile: body.profile,
         personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
@@ -793,7 +787,6 @@ async fn recommend_next(
         novelty: body.novelty.clamp(-1.0, 2.0),
         diversity: body.diversity.clamp(0.0, 1.0),
         exclude_recording_mbids: body.exclude_recording_mbids,
-        audio_filters: body.audio_filters,
         profile: body.profile,
         personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
@@ -887,7 +880,6 @@ fn build_rerank_opts(body: &RerankBody) -> Result<tacet_rec::RerankOptions, ApiE
         diversity: body.diversity.clamp(0.0, 1.0),
         novelty: body.novelty.clamp(-1.0, 2.0),
         max_per_artist: body.max_per_artist.min(100),
-        audio_filters: body.audio_filters.clone(),
         profile: body.profile.clone(),
         personalization: body.personalization.clamp(0.0, 0.6),
         ..Default::default()
@@ -1285,7 +1277,6 @@ mod tests {
                 isrc TEXT,
                 genres TEXT,
                 popularity INTEGER,
-                audio_features TEXT,
                 work_id TEXT,
                 acclaim REAL
             );
@@ -1309,7 +1300,6 @@ mod tests {
                 "GB01A9100001",
                 r#"["shoegaze"]"#,
                 75,
-                r#"{"tempo":118.0,"energy":0.82,"valence":0.55}"#,
                 0.8,
             ),
             (
@@ -1322,7 +1312,6 @@ mod tests {
                 "GB01A9300002",
                 r#"["shoegaze"]"#,
                 72,
-                r#"{"tempo":102.0,"energy":0.64,"valence":0.42}"#,
                 0.9,
             ),
             (
@@ -1335,7 +1324,6 @@ mod tests {
                 "JP01A7600003",
                 r#"["jazz"]"#,
                 65,
-                r#"{"tempo":68.0,"energy":0.18,"valence":0.22}"#,
                 0.7,
             ),
             (
@@ -1348,14 +1336,13 @@ mod tests {
                 "JP01A7600004",
                 r#"["jazz"]"#,
                 60,
-                r#"{"tempo":132.0,"energy":0.52,"valence":0.65}"#,
                 0.6,
             ),
         ];
         for r in &track_rows {
             conn.execute(
-                "INSERT INTO tracks VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,?11)",
-                rusqlite::params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10],
+                "INSERT INTO tracks VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10)",
+                rusqlite::params![r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9],
             )
             .unwrap();
             conn.execute(
@@ -1670,7 +1657,7 @@ mod tests {
         assert!(unk_json["recordings"].as_array().unwrap().is_empty());
         assert_eq!(unk_json["unresolved_seeds"].as_array().unwrap().len(), 1);
 
-        // POST /v1/recommend/recordings with audio_filters + negative steering
+        // POST /v1/recommend/recordings with negative steering
         let (st, _, rec_json) = send_json(
             &app,
             Method::POST,
@@ -1678,7 +1665,6 @@ mod tests {
             Some(serde_json::json!({
                 "artists": [{"value": "My Bloody Valentine", "weight": 1.0}],
                 "genres": [{"value": "jazz", "weight": -1.0}],
-                "audio_filters": {"min_tempo": 95.0, "max_tempo": 125.0},
                 "limit": 5
             })),
             Some("secret-key"),
@@ -1687,10 +1673,6 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let recs = rec_json["recordings"].as_array().unwrap();
         assert!(!recs.is_empty());
-        for r in recs {
-            let tempo = r["audio_features"]["tempo"].as_f64().unwrap();
-            assert!((95.0..=125.0).contains(&tempo));
-        }
 
         // POST /v1/recommend/release-groups: era filtering (excludes 1976 RG_3) + 400 on inverted range
         let (st, _, rg_json) = send_json(
@@ -1876,7 +1858,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(fy_rr["artists"].as_array().unwrap().len(), 2);
 
-        // Personalized /v1/recommend/next with profile + audio_filters
+        // Personalized /v1/recommend/next with profile
         let (st, _, next_prof) = send_json(
             &app,
             Method::POST,
@@ -1885,7 +1867,6 @@ mod tests {
                 "recent_recordings": [REC_1],
                 "profile": profile,
                 "personalization": 0.3,
-                "audio_filters": {"tempo_min": 60.0, "tempo_max": 200.0},
                 "limit": 5
             })),
             Some("secret-key"),

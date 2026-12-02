@@ -116,17 +116,6 @@ export function RecordingsList({
                       {g}
                     </button>
                   ))}
-                  {rec.audio_features && (
-                    <span className="ml-1 hidden font-mono text-[10.5px] text-white/40 tabular-nums md:inline">
-                      {rec.audio_features.tempo ? `${Math.round(rec.audio_features.tempo)} bpm` : ""}
-                      {rec.audio_features.energy !== undefined
-                        ? ` · E ${Math.round(rec.audio_features.energy * 100)}%`
-                        : ""}
-                      {rec.audio_features.valence !== undefined
-                        ? ` · V ${Math.round(rec.audio_features.valence * 100)}%`
-                        : ""}
-                    </span>
-                  )}
                 </div>
               </div>
             </div>

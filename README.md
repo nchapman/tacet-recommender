@@ -17,7 +17,7 @@ Supports track, album, and artist similarity, multi-seed playlists with positive
   1. **Candidate generation**: 1-bit Randomized Hadamard Transform (`B1 + RHT`) HNSW graphs (`usearch`, memory-mapped) for fast Hamming candidate retrieval.
   2. **Exact reranking**: memory-mapped per-row `int8` (`v8.2-full`) or `NF4 + RHT` 4-bit NormalFloat (`v8.2-lite`) embeddings with single-pass zero-FWHT dot products.
 - **Natural-language Vibe search**: quantized `intfloat/multilingual-e5-small` (`vibe_encoder_int8.onnx`) + projection head (`vibe_head.onnx`) running in-process via ONNX Runtime (`ort`), with an in-memory LRU cache and pooled worker sessions.
-- **Cold-start track projection (ACARec)**: `acarec_audio.onnx` projects unseen tracks into the shared embedding space using structured audio features and/or known-artist context passed inline on `/v1/recommend/*` and `/v1/rerank/*`.
+- **Cold-start track projection (ACARec)**: `acarec_audio.onnx` projects unseen tracks into the shared embedding space by attending over the known artist's existing catalog (artist-catalog attention) with metadata-only content features (genres, title flags, duration/year). No audio analysis or third-party audio features.
 - **Stateless multi-interest personalization**: `POST /v1/profile/build` clusters a user's library items via multi-start weighted spherical k-means into a compact, client-held `TasteProfile` (1–16 L2-normalized centers + weights + auto-labeled top genres). Clients store the profile locally and attach it to `/v1/recommend/*` or `/v1/rerank/*` for seedless "For You" recommendations or adaptive seeded personalization — with zero server-side user state.
 - **In-memory catalog search**: Compact background-built search index (`GET /v1/search`) over artists, release groups, and recordings with exact/prefix/multi-token ranking.
 - **Hygiene & graph rules**: MusicBrainz artist relationship graph (self-aliases, side projects, former bands), live/remix/karaoke variant filtering, peer-scale calibration, and Maximal Marginal Relevance (MMR) diversity.
@@ -116,7 +116,7 @@ All routes and JSON fields use canonical **MusicBrainz terminology** (`recording
 | `GET /v1/similar/recordings?id=...&limit=20` | Recordings similar to a seed recording (MBID or ISRC) |
 | `GET /v1/similar/release-groups?id=...&limit=20` | Release groups similar to a seed release group (MBID or UPC) |
 | `GET /v1/similar/artists?id=...&limit=20` | Artists similar to a seed artist (MBID or name) |
-| `POST /v1/recommend/recordings` | Multi-seed and/or `profile`-based recording recommendations (`recordings`, `release_groups`, `artists`, `genres`, `moods`, inline `cold_recordings`, `profile`, `personalization`, negative weights, `diversity`, `novelty`, `audio_filters`) |
+| `POST /v1/recommend/recordings` | Multi-seed and/or `profile`-based recording recommendations (`recordings`, `release_groups`, `artists`, `genres`, `moods`, inline `cold_recordings`, `profile`, `personalization`, negative weights, `diversity`, `novelty`) |
 | `POST /v1/recommend/release-groups` | Multi-seed and/or `profile`-based release-group recommendations |
 | `POST /v1/recommend/artists` | Multi-seed and/or `profile`-based artist recommendations |
 | `POST /v1/recommend/next` | Next-recording continuation from `recent_recordings` + `skipped_recordings` |
