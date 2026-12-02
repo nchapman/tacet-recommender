@@ -28,13 +28,13 @@ Supports track, album, and artist similarity, multi-seed playlists with positive
 
 Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.3`](https://huggingface.co/nchapman/tacet-recommender-v8.3):
 
-> **v8.3** removes discontinued third-party audio features end-to-end (API `audio_filters`, per-track `audio_features`, ACARec audio inputs — the projector now uses metadata + artist-catalog attention only) and rebalances the mini bundle to **120k tracks / 80k LPs / 120k artists**, chosen by a fixed-ground-truth semi-cold-start evaluation sweep. Embeddings and the ACARec ONNX are unchanged from v8.2; profiles built against v8.2 bundles must be rebuilt (`model_version` mismatch is reported explicitly).
+> **v8.3** removes discontinued third-party audio features end-to-end (API `audio_filters`, per-track `audio_features`, ACARec audio inputs — the projector now uses metadata + artist-catalog attention only) and rebalances the mini bundle to **100k tracks / 80k LPs / 80k artists** (~526 MB), chosen by a fixed-ground-truth sweep optimizing album-shelf recall and library coverage for the album-centric embedded app. Embeddings and the ACARec ONNX are unchanged from v8.2; profiles built against v8.2 bundles must be rebuilt (`model_version` mismatch is reported explicitly).
 
 | Bundle | Disk Size | Warm RSS | Tracks | Albums (LPs) | Artists | Quantization |
 |---|---:|---:|---:|---:|---:|---|
 | **`v8.3-full`** | `3.25 GB` | `~2.4 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `B1+RHT` HNSW + `int8` |
 | **`v8.3-lite`** | `1.03 GB` | `~1.4 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `B1+RHT` HNSW + `NF4+RHT` |
-| **`v8.3-mini`** | `588 MB` | `~900 MB` | `120,000` | `80,000` (`80,000`) | `120,000` | `B1+RHT` HNSW + `NF4+RHT` |
+| **`v8.3-mini`** | `526 MB` | `~880 MB` | `100,000` | `80,000` (`80,000`) | `80,000` | `B1+RHT` HNSW + `NF4+RHT` |
 
 ### Measured HTTP Latency (Apple Silicon CPU, single binary)
 
@@ -42,8 +42,8 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.3
 |---|---:|---:|---:|
 | `GET /v1/similar/artists` | `5.3 ms` | `5.5 ms` | `4.3 ms` |
 | `POST /v1/recommend/recordings` (artist/recording seeds) | `1.7 ms` | `1.6 ms` | `1.8 ms` |
-| `POST /v1/recommend/recordings` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` | `12.1 ms` |
-| `POST /v1/recommend/recordings` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` | `14.4 ms` |
+| `POST /v1/recommend/recordings` (vibe prompt, warm) | `13.0 ms` | `14.6 ms` | `12.3 ms` |
+| `POST /v1/recommend/recordings` (artist + vibe, warm) | `15.9 ms` | `13.8 ms` | `15.0 ms` |
 
 ---
 
@@ -52,7 +52,7 @@ Prebuilt bundles are hosted on Hugging Face at [`nchapman/tacet-recommender-v8.3
 ### 1. Download a bundle
 
 ```bash
-# Downloads v8.3-mini (~588 MB, fits in 1 GB RAM) into ./bundles/v8.3-mini
+# Downloads v8.3-mini (~526 MB, fits in 1 GB RAM) into ./bundles/v8.3-mini
 ./scripts/download-bundle.sh mini
 
 # Or v8.3-lite (~1.03 GB, default)

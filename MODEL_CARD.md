@@ -12,7 +12,7 @@ tags:
 
 Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://github.com/nchapman/tacet-recommender) — a stateless, pure-Rust MusicBrainz-native music recommendation engine.
 
-**v8.3 changes:** discontinued third-party audio features are removed end-to-end (no `audio_features` payloads, no `audio_filters`, ACARec content features are metadata-only with the audio input dims held at zero). The mini bundle mix is rebalanced to 120k tracks / 80k LPs / 120k artists based on a data-driven semi-cold-start sweep. Embeddings, ANN indices, and the ACARec ONNX weights are otherwise identical to v8.2.
+**v8.3 changes:** discontinued third-party audio features are removed end-to-end (no `audio_features` payloads, no `audio_filters`, ACARec content features are metadata-only with the audio input dims held at zero). The mini bundle mix is rebalanced to 100k tracks / 80k LPs / 80k artists (~526 MB) based on a data-driven sweep optimizing album-shelf recall and library coverage at a ~500 MB default. Embeddings, ANN indices, and the ACARec ONNX weights are otherwise identical to v8.2.
 
 ## Available Variants
 
@@ -20,11 +20,11 @@ Prebuilt, self-contained model bundles for [**Tacet Recommender**](https://githu
 |---|---:|---:|---:|---:|---:|---|
 | `v8.3-full/model/` | `3.25 GB` | `1,680,275` | `500,384` (`321,270`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `int8` |
 | `v8.3-lite/model/` | `1.03 GB` | `400,000` | `150,000` (`150,000`) | `182,029` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
-| `v8.3-mini/model/` | `588 MB` | `120,000` | `80,000` (`80,000`) | `120,000` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
+| `v8.3-mini/model/` | `526 MB` | `100,000` | `80,000` (`80,000`) | `80,000` | `878` | `SQLite` + `B1+RHT` USearch HNSW + `NF4+RHT` |
 
 - **`v8.3-full`**: full 1.68M-track catalog with per-row `int8` quantized 512-d embeddings. Recommended for production servers with `>= 4 GB` RAM.
 - **`v8.3-lite`**: top 400k tracks & 150k studio LPs with 4-bit `NF4 + RHT` quantized embeddings (`~1.4 GB` warm RSS). Recommended default for laptops and general servers.
-- **`v8.3-mini`**: top 120k tracks, 80k studio LPs, and 120k artists with full multilingual Vibe + ACARec (`~900 MB` warm footprint). Fits inside a 1 GB RAM VPS, Raspberry Pi, or embedded desktop app. Mix selected by a fixed-ground-truth semi-cold-start / warm / album-level evaluation sweep over 24 candidate budgets.
+- **`v8.3-mini`**: top 100k tracks, 80k studio LPs, and 80k artists with full multilingual Vibe + ACARec (`~880 MB` warm footprint). Fits inside a 1 GB RAM VPS, Raspberry Pi, or embedded desktop app. Mix selected by a fixed-ground-truth sweep over 41 candidate budgets, optimizing album-shelf Recall@20 and library coverage (98% of demand albums resolve via the album→artist fallback ladder) for the album-centric embedded app at a ~500 MB default.
 
 ## Technical Overview
 
