@@ -29,7 +29,7 @@
 //!     BuildProfileOptions, RecommenderEngine, ReleaseGroupRecommendOptions, SeedSpec, SeedType,
 //! };
 //!
-//! let engine = RecommenderEngine::load(Path::new("./bundles/v8.2-lite"))?;
+//! let engine = RecommenderEngine::load(Path::new("./bundles/0.8.4-lite"))?;
 //!
 //! // Build a client-held multi-interest TasteProfile from a user's library albums
 //! let library = vec![

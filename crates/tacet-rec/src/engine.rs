@@ -39,7 +39,7 @@ struct ModelMetaFile {
 }
 
 fn default_version() -> String {
-    "v8.2".to_string()
+    "0.8.4".to_string()
 }
 
 struct ResolvedSeed {
@@ -178,7 +178,7 @@ impl LoadOptions {
 }
 
 impl RecommenderEngine {
-    /// Load a compact `v8.2-full` / `v8.2-lite` / `v8.2-mini` bundle (accepts either bundle root or `model/` dir).
+    /// Load a compact `0.8.4-full` / `0.8.4-lite` / `0.8.4-mini` bundle (accepts either bundle root or `model/` dir).
     pub fn load(bundle_path: &Path) -> Result<Self> {
         Self::load_with_options(bundle_path, &LoadOptions::default())
     }
@@ -539,6 +539,47 @@ impl RecommenderEngine {
             return vec![0.0; self.dim];
         }
         self.artist_emb.get_row(idx)
+    }
+
+    /// Exact dot products of `q_vec` against a subset of album rows (zero-filled for OOB rows).
+    pub fn album_dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
+        self._entity_dot_subset(&self.album_emb, self.album_ids.len(), idxs, q_vec)
+    }
+
+    /// Exact dot products of `q_vec` against a subset of artist rows (zero-filled for OOB rows).
+    pub fn artist_dot_subset(&self, idxs: &[usize], q_vec: &[f32]) -> Vec<f32> {
+        self._entity_dot_subset(&self.artist_emb, self.artist_ids.len(), idxs, q_vec)
+    }
+
+    fn _entity_dot_subset(
+        &self,
+        table: &EmbeddingTable,
+        max_len: usize,
+        idxs: &[usize],
+        q_vec: &[f32],
+    ) -> Vec<f32> {
+        if q_vec.len() != self.dim {
+            return vec![0.0; idxs.len()];
+        }
+        let mut valid_pos = Vec::with_capacity(idxs.len());
+        let mut valid_idxs = Vec::with_capacity(idxs.len());
+        for (pos, &idx) in idxs.iter().enumerate() {
+            if idx < max_len {
+                valid_pos.push(pos);
+                valid_idxs.push(idx);
+            }
+        }
+        if valid_idxs.len() == idxs.len() {
+            return table.dot_subset(idxs, q_vec);
+        }
+        let mut out = vec![0.0; idxs.len()];
+        if !valid_idxs.is_empty() {
+            let dots = table.dot_subset(&valid_idxs, q_vec);
+            for (pos, score) in valid_pos.into_iter().zip(dots) {
+                out[pos] = score;
+            }
+        }
+        out
     }
 
     pub fn genre_embedding(&self, idx: usize) -> Vec<f32> {

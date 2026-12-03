@@ -309,3 +309,46 @@ fn golden_parity_v8_2_lite() {
     let neg_ov = overlap(&neg_res, &fixture.queries.rh_minus_khr);
     assert!(neg_ov >= 7, "rh_minus_khr overlap too low: {neg_ov}/10");
 }
+
+/// Exact-parity pins for the entity tables 0.8.4 actually changed (album & artist
+/// folding basis, `freq_exp=0.5`). Mirrors the track pins in `golden_parity_v8_2_lite`.
+#[test]
+fn golden_parity_album_artist_math_v0_8_4() {
+    let Some(bundle_path) = lite_bundle_path() else {
+        eprintln!("Skipping golden_parity_album_artist_math_v0_8_4: local lite bundle not present");
+        return;
+    };
+    #[derive(Deserialize)]
+    struct EntityMath {
+        album_emb_0_first16: Vec<f32>,
+        album_emb_0_dot_subset: Vec<f32>,
+        artist_emb_0_first16: Vec<f32>,
+        artist_emb_0_dot_subset: Vec<f32>,
+    }
+    #[derive(Deserialize)]
+    struct Fixture {
+        entity_math: EntityMath,
+    }
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/golden_v8_2_lite.json");
+    let fixture: Fixture =
+        serde_json::from_str(&std::fs::read_to_string(&fixture_path).expect("fixture")).unwrap();
+    let eng = RecommenderEngine::load(&bundle_path).expect("load lite");
+    assert_eq!(eng.model_version, "0.8.4-lite", "expected the 0.8.4-lite bundle");
+
+    let subset = [0usize, 1, 2, 10, 100, 1234];
+    for (name, v0, want16, dots, want_dots) in [
+        ("album", eng.album_embedding(0), &fixture.entity_math.album_emb_0_first16,
+         eng.album_dot_subset(&subset, &eng.album_embedding(0)), &fixture.entity_math.album_emb_0_dot_subset),
+        ("artist", eng.artist_embedding(0), &fixture.entity_math.artist_emb_0_first16,
+         eng.artist_dot_subset(&subset, &eng.artist_embedding(0)), &fixture.entity_math.artist_emb_0_dot_subset),
+    ] {
+        for (i, (&got, &want)) in v0.iter().take(16).zip(want16.iter()).enumerate() {
+            assert!((got - want).abs() < 1e-4, "{name}_emb[0][{i}] mismatch: got={got} want={want}");
+        }
+        for (i, (&got, &want)) in dots.iter().zip(want_dots.iter()).enumerate() {
+            assert!((got - want).abs() < 1e-4, "{name}_dot_subset[{i}] mismatch: got={got} want={want}");
+        }
+        assert_eq!(dots.len(), want_dots.len(), "{name}_dot_subset length");
+    }
+}

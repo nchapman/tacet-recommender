@@ -25,10 +25,10 @@ use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLay
 #[derive(Parser, Debug)]
 #[command(
     name = "tacet-rec-server",
-    about = "Stateless Tacet v8.3 recommendation server"
+    about = "Stateless Tacet 0.8.4 recommendation server"
 )]
 struct Args {
-    /// Path to compact v8.2 bundle root or model/ directory
+    /// Path to compact 0.8.4 bundle root or model/ directory
     #[arg(long, env = "TACET_REC_BUNDLE")]
     bundle: PathBuf,
 
@@ -1261,7 +1261,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             model.join("model_meta.json"),
-            r#"{"model_version":"v8.3-test","storage_format":"sqlite+b1_rht+i8"}"#,
+            r#"{"model_version":"0.8.4-test","storage_format":"sqlite+b1_rht+i8"}"#,
         )
         .unwrap();
 

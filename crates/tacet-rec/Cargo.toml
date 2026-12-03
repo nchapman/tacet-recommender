@@ -3,7 +3,7 @@ name = "tacet-rec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust music recommendation engine for Tacet v8.2 compact bundles"
+description = "Pure-Rust music recommendation engine for Tacet 0.8.4 compact bundles"
 
 [dependencies]
 anyhow.workspace = true

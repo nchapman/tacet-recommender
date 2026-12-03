@@ -3,7 +3,7 @@ members = ["crates/tacet-rec", "crates/tacet-rec-server"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.8.4"
 edition = "2024"
 license = "MIT"
 authors = ["Tacet"]

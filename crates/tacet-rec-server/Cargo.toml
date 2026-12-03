@@ -3,7 +3,7 @@ name = "tacet-rec-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Stateless HTTP recommendation server for Tacet v8.2 bundles"
+description = "Stateless HTTP recommendation server for Tacet 0.8.4 bundles"
 
 [dependencies]
 anyhow.workspace = true
